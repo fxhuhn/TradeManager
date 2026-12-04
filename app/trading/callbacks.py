@@ -255,6 +255,8 @@ class TwsCallbacksManager:
         self.update_account_metrics_callback = update_account_metrics_callback
         self._order_locks: dict[int, asyncio.Lock] = {}
         self._broker_connected: bool = True
+        self._broker_connected_event: asyncio.Event = asyncio.Event()
+        self._broker_connected_event.set()
         self._notified_cancelled_order_ids: set[int] = set()
         self._orders_with_warning_399: set[int] = set()
         self._read_only_alerted: bool = False
@@ -274,6 +276,7 @@ class TwsCallbacksManager:
     def on_connected(self) -> None:
         """Setzt den Broker-Verbindungsstatus bei erfolgreichem Socket-Aufbau auf aktiv."""
         self._broker_connected = True
+        self._broker_connected_event.set()
         self._read_only_alerted = False
         logger.info(
             "TWS/Gateway connection established: broker status marked connected"
@@ -283,6 +286,11 @@ class TwsCallbacksManager:
     def is_broker_connected(self) -> bool:
         """Gibt an, ob die WAN-Verbindung zum Broker-Server aktiv ist."""
         return self._broker_connected
+
+    @property
+    def broker_connected_event(self) -> asyncio.Event:
+        """Gibt das Event zurück, das gesetzt ist, solange die WAN-Verbindung zum Broker steht."""
+        return self._broker_connected_event
 
     def _get_order_lock(self, order_id: int) -> asyncio.Lock:
         """Gibt das Lock für eine spezifische Order ID zurück (erstellt es bei Bedarf)."""
@@ -427,7 +435,7 @@ class TwsCallbacksManager:
                     return False
 
                 await db.execute(
-                    "UPDATE orders SET status = ?, perm_id = ? WHERE order_id = ?",
+                    "UPDATE orders SET status = ?, perm_id = COALESCE(NULLIF(?, 0), perm_id) WHERE order_id = ?",
                     (status, permanent_id, order_id),
                 )
                 logger.debug(
@@ -1386,8 +1394,24 @@ class TwsCallbacksManager:
                 classification=error_class.name,
             )
 
+            broker_state_changed: bool | None = None
+            if request_id == -1 and error_code in (1100, 2110):
+                broker_state_changed = self._broker_connected
+                self._broker_connected = False
+                self._broker_connected_event.clear()
+            elif error_class == ErrorClass.RECONNECT:
+                broker_state_changed = not self._broker_connected
+                self._broker_connected = True
+                self._broker_connected_event.set()
+
             asyncio.create_task(
-                self._process_error(request_id, error_code, error_string, error_class)
+                self._process_error(
+                    request_id,
+                    error_code,
+                    error_string,
+                    error_class,
+                    broker_state_changed=broker_state_changed,
+                )
             )
         except Exception as unhandled:
             logger.exception(
@@ -1412,14 +1436,21 @@ class TwsCallbacksManager:
         error_code: int,
         error_string: str,
         error_class: ErrorClass,
+        broker_state_changed: bool | None = None,
     ) -> bool:
         """Behandelt Verbindungsverlust- und Reconnect-Meldungen von TWS.
 
         Gibt True zurück, wenn der Fehler als Verbindungsereignis behandelt wurde.
         """
         if request_id == -1 and error_code in (1100, 2110):
-            if self._broker_connected:
-                self._broker_connected = False
+            should_notify = (
+                broker_state_changed
+                if broker_state_changed is not None
+                else self._broker_connected
+            )
+            self._broker_connected = False
+            self._broker_connected_event.clear()
+            if should_notify:
                 await self.notifier.send_broker_connection_status(
                     is_connected=False,
                     error_code=error_code,
@@ -1429,8 +1460,14 @@ class TwsCallbacksManager:
 
         if error_class == ErrorClass.RECONNECT:
             logger.info("Reconnect signaled. Triggering recovery run.")
-            if not self._broker_connected:
-                self._broker_connected = True
+            should_notify = (
+                broker_state_changed
+                if broker_state_changed is not None
+                else (not self._broker_connected)
+            )
+            self._broker_connected = True
+            self._broker_connected_event.set()
+            if should_notify:
                 await self.notifier.send_broker_connection_status(
                     is_connected=True,
                     error_code=error_code,
@@ -1493,6 +1530,7 @@ class TwsCallbacksManager:
         error_code: int,
         error_string: str,
         error_class: ErrorClass,
+        broker_state_changed: bool | None = None,
     ) -> None:
         """Verarbeitet klassifizierten API-Fehler."""
         try:
@@ -1504,7 +1542,11 @@ class TwsCallbacksManager:
                 return
 
             if await self._handle_connection_error(
-                request_id, error_code, error_string, error_class
+                request_id,
+                error_code,
+                error_string,
+                error_class,
+                broker_state_changed=broker_state_changed,
             ):
                 return
 
@@ -1940,6 +1982,7 @@ class TwsCallbacksManager:
     def on_disconnected(self) -> None:
         """Loggt Verbindungsverlust zu TWS und alarmiert den Betreiber."""
         self._broker_connected = False
+        self._broker_connected_event.clear()
         is_planned = self._is_planned_weekly_gateway_restart()
 
         if is_planned:

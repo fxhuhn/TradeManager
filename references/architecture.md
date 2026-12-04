@@ -227,6 +227,7 @@ The lifecycle status changes of a trade group's order are stateful and governed 
 | — | `Created` | Order record is parsed, downscaled successfully, and written to database. |
 | `Created` | `Submitted` | Queue worker transmits parent/child legs to IBKR socket (first parent exit, then parent entry), or TWS reports `PendingSubmit`. |
 | `Created` | `Cancelled` | Reauthorization/token wait loop reaches regular trading hours close without user approval in Client Portal. Remaining group orders expire. |
+| `Submitted` | `Created` | Order remains unconfirmed (`perm_id IS NULL OR perm_id = 0`) during a broker WAN outage (`Error 1100/2110`) or is missing from live `reqOpenOrdersAsync()` after the 30-second grace period (while `retry_count < max_retries`). Automatically re-queued for clean re-transmission. |
 | `Submitted` | `PreSubmitted` | Gateway returns receipt acknowledgment event. |
 | `Submitted` | `Error` | What-If simulation fails, connection is severed, or API submission returns immediate error. |
 | `PreSubmitted`| `Filled` | Order average fill price and size matches requested target amount. Triggers settlement computation. |
@@ -241,6 +242,7 @@ The lifecycle status changes of a trade group's order are stateful and governed 
   * **`PendingSubmit`**: Mapped dynamically to `Submitted`. Does not regress orders already in `PreSubmitted`.
   * **`PendingCancel`**: Ephemeral in-flight transition state. Acknowledged and logged; `perm_id` updated if missing. Does not overwrite persistent SQLite `status` (preserving CHECK constraint) and does not fire failure alerts.
   * **Status Monotonicity**: Once an order reaches `PreSubmitted`, subsequent delayed `Submitted` or `PendingSubmit` callbacks are ignored and will not regress the order state.
+  * **`perm_id` Preservation**: Status updates in callbacks and recovery use `COALESCE(NULLIF(?, 0), perm_id)` so a confirmed `perm_id > 0` can never be overwritten by `0`.
   * **EOD & GTD Cancellation Suppression**: Cancellations occurring within 15 minutes of market close (from 15:45 US/Eastern or 17:15 Europe/Berlin) or after GTD cutoff (`is_past_loc_gtd_cutoff`) are recognized as regular expiration events; error alerts to Telegram are suppressed.
 
 

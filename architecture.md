@@ -167,6 +167,7 @@ This section provides a detailed reference of all public classes and functions i
 - `check_high_slippage` (Function): Compares actual fills against targets for slippage warnings.
 - `check_archived_error_files` (Function): Periodically scans archive directory for error files.
 - `check_hanging_orders` (Function): Periodically checks for orders lingering in Created status.
+- `check_unconfirmed_submitted_orders` (Function): Runs 24/7 on trading days (Mon-Fri) to alert on Submitted orders lacking IBKR server acknowledgement (`perm_id = 0` or `NULL`).
 - `AlertState` (Class): Manages reported order and group identifiers to prevent duplicate alerts.
   - `is_order_reported` (Method)
   - `mark_order_reported` (Method)
@@ -178,6 +179,9 @@ This section provides a detailed reference of all public classes and functions i
   - `mark_hanging_order_reported` (Method)
   - `get_or_set_hanging_first_seen` (Method)
   - `prune_hanging_orders` (Method)
+  - `is_unconfirmed_order_reported` (Method)
+  - `mark_unconfirmed_order_reported` (Method)
+  - `prune_unconfirmed_orders` (Method)
 
 ### 4.6 Module: `app.services.csv_reader`
 - `validate_group` (Function): Asserts bracket consistency and validity of leg rows.
@@ -239,6 +243,7 @@ This section provides a detailed reference of all public classes and functions i
 - `register_all` (Function/Method): Binds TwsCallbacksManager event handlers to TWS.
 - `on_connected` (Function/Method): Callback invoked when the socket connects to Gateway, resetting broker connection status to active.
 - `is_broker_connected` (Property): Indicates whether the WAN connection between TWS/Gateway and IBKR broker servers is active.
+- `broker_connected_event` (Property): Asyncio event synchronously cleared on Error 1100/2110 and set on reconnect/Error 1101/1102.
 - `on_order_status` (Function/Method): Callback invoked when order states transition.
 - `on_exec_details` (Function/Method): Callback for trade execution details.
 - `on_commission_report` (Function/Method): Callback handling trade commission details.
@@ -282,7 +287,8 @@ This section provides a detailed reference of all public classes and functions i
 - `resolve_active_future_contract` (Function): Dynamically resolves the active CME future contract with highest volume, strictly filtering out contracts with less than the configured minimum days to expiration.
 
 ### 4.15 Module: `app.trading.recovery`
-- `run_recovery` (Function): Restores system database matching gateway states.
+- `should_requeue_unconfirmed_order` (Function): Pure check determining whether a Submitted order without `perm_id` missing from TWS has exceeded the 30s grace period for re-transmission.
+- `run_recovery` (Function): Restores system database matching gateway states using live `reqOpenOrdersAsync()` responses.
 - `fetch_active_orders` (Function): Requests outstanding execution brackets.
 - `fetch_completed_orders` (Function): Fetches finalized bracket details.
 - `reconcile_broker_positions` (Function): Reconciles live IBKR positions with local database, auto-recovering unassigned positions into orders and executions tables.
@@ -303,7 +309,8 @@ This section provides a detailed reference of all public classes and functions i
 
 ### 4.18 Module: `app.trading.worker`
 - `WorkerExecutionContext` (Class): Immutable parameter container encapsulating database, TWS client, notifier, and configuration dependencies.
-- `execution_worker` (Function): Asynchronous background consumer service processing trade group placement requests from the queue.
+- `should_abort_unconfirmed_submission` (Function): Pure check determining whether a transmitted order remained unconfirmed (`PendingSubmit`, `perm_id=0`) during a broker WAN outage.
+- `execution_worker` (Function): Asynchronous background consumer service processing trade group placement requests from the queue (gated on both socket and broker WAN connectivity).
 - `process_trade_group` (Function): Core worker loop evaluating a single trade group sequence.
 - `handle_reauthorization_wait` (Function): Pauses order execution upon a token/reauthorization requirement, performs periodic What-If probes, sends Telegram alerts, and cancels expired orders upon market close.
 - `get_live_position_quantity` (Function): Queries live broker position quantity for a specific account and symbol.

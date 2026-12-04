@@ -325,6 +325,12 @@ class TradingSystemOrchestrator:
             self.config,
         )
 
+    def _is_broker_connected(self) -> bool:
+        """Gibt an, ob die Broker-WAN-Verbindung aktiv ist."""
+        if self.callbacks_manager is not None:
+            return self.callbacks_manager.is_broker_connected
+        return bool(self.interactive_brokers.isConnected())
+
     async def run_recovery_callback(self) -> None:
         """Führt eine Synchronisations- und Recovery-Phase aus.
 
@@ -332,6 +338,12 @@ class TradingSystemOrchestrator:
         """
         if not self.interactive_brokers.isConnected():
             logger.warning("Recovery skipped: IB is not connected")
+            return
+
+        if not self._is_broker_connected():
+            logger.warning(
+                "Recovery skipped: Broker WAN connection is inactive (Error 1100/2110)"
+            )
             return
 
         database_connection_instance = await self.create_database_connection()
@@ -343,6 +355,7 @@ class TradingSystemOrchestrator:
                 self.notifier,
                 self.trigger_settlement_callback,
                 self.config,
+                is_broker_connected=self._is_broker_connected,
             )
         finally:
             await database_connection_instance.close()
@@ -383,6 +396,12 @@ class TradingSystemOrchestrator:
                 self.queue,
                 self.notifier,
                 self.config,
+                is_broker_connected=self._is_broker_connected,
+                broker_connected_event=(
+                    self.callbacks_manager.broker_connected_event
+                    if self.callbacks_manager is not None
+                    else None
+                ),
             )
         )
 
@@ -407,6 +426,7 @@ class TradingSystemOrchestrator:
                 trigger_settlement_callback=self.trigger_settlement_callback,
                 config=self.config,
                 interval_seconds=self.config.app.order_sync_interval_s,
+                is_broker_connected=self._is_broker_connected,
             )
         )
 

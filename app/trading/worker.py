@@ -94,12 +94,60 @@ def _format_submitted_orders_summary(
     return order_dicts
 
 
+def should_abort_unconfirmed_submission(
+    tws_status: str,
+    perm_id: int | None,
+    transmit: bool,
+    broker_connected: bool,
+) -> bool:
+    """Prüft, ob eine gesendete Order wegen WAN-Verlust unbestätigt geblieben ist."""
+    if not transmit or broker_connected:
+        return False
+    return tws_status == "PendingSubmit" and (perm_id is None or perm_id == 0)
+
+
+async def _wait_for_broker_connection(
+    interactive_brokers: IB,
+    trade_group_id: str,
+    is_broker_connected: Callable[[], bool] | None = None,
+    broker_connected_event: asyncio.Event | None = None,
+) -> None:
+    """Wartet, bis sowohl der lokale TWS-Socket als auch die Broker-WAN-Verbindung stehen."""
+    while True:
+        socket_connected = interactive_brokers.isConnected()
+        wan_connected = (
+            is_broker_connected() if is_broker_connected is not None else True
+        )
+        if socket_connected and wan_connected:
+            return
+        if not socket_connected:
+            logger.warning(
+                "Interactive Brokers not connected. Waiting for reconnection before placing order.",
+                trade_group_id=trade_group_id,
+            )
+            await asyncio.sleep(5.0)
+        else:
+            logger.warning(
+                "Broker WAN connection lost (Error 1100/2110). Waiting for restore before placing order.",
+                trade_group_id=trade_group_id,
+            )
+            if broker_connected_event is not None:
+                try:
+                    await asyncio.wait_for(broker_connected_event.wait(), timeout=5.0)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(5.0)
+
+
 async def execution_worker(
     db_factory: Callable[[], Awaitable[aiosqlite.Connection]],
     interactive_brokers: IB,
     queue: asyncio.Queue[str],
     notifier: TelegramNotifier,
     config: Config,
+    is_broker_connected: Callable[[], bool] | None = None,
+    broker_connected_event: asyncio.Event | None = None,
 ) -> None:
     """
     Asynchroner Execution Worker (Hintergrunddienst).
@@ -114,19 +162,33 @@ async def execution_worker(
         try:
             trade_group_id = await queue.get()
 
-            # Wenn die Verbindung getrennt ist, warten wir, bis sie wieder steht
-            while not interactive_brokers.isConnected():
-                logger.warning(
-                    "Interactive Brokers not connected. Waiting for reconnection before placing order.",
-                    trade_group_id=trade_group_id,
-                )
-                await asyncio.sleep(5.0)
+            # Wenn Socket oder Broker-WAN-Verbindung getrennt ist, warten, bis sie wieder steht
+            await _wait_for_broker_connection(
+                interactive_brokers=interactive_brokers,
+                trade_group_id=trade_group_id,
+                is_broker_connected=is_broker_connected,
+                broker_connected_event=broker_connected_event,
+            )
 
             db = await db_factory()
             try:
-                await process_trade_group(
-                    db, interactive_brokers, trade_group_id, notifier, config
-                )
+                if (
+                    is_broker_connected is not None
+                    or broker_connected_event is not None
+                ):
+                    await process_trade_group(
+                        db,
+                        interactive_brokers,
+                        trade_group_id,
+                        notifier,
+                        config,
+                        is_broker_connected=is_broker_connected,
+                        broker_connected_event=broker_connected_event,
+                    )
+                else:
+                    await process_trade_group(
+                        db, interactive_brokers, trade_group_id, notifier, config
+                    )
             finally:
                 await db.close()
 
@@ -220,6 +282,7 @@ async def _ensure_entry_order_submitted(
     notifier: TelegramNotifier,
     config: Config,
     placed_orders: list[OrderRow],
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> OrderRow | None:
     """Verifies or submits the ENTRY order, aborting remaining group orders if transmission fails."""
     if entry_order.status == "Created":
@@ -235,6 +298,7 @@ async def _ensure_entry_order_submitted(
             notifier,
             config,
             placed_orders,
+            is_broker_connected=is_broker_connected,
         )
         if not updated_entry or updated_entry.status in ("Error", "Cancelled"):
             logger.warning(
@@ -248,6 +312,12 @@ async def _ensure_entry_order_submitted(
             )
             await _abort_remaining_trade_group_orders(
                 db, trade_group_id, failure_status
+            )
+            return None
+        if updated_entry.status == "Created":
+            logger.warning(
+                "ENTRY order deferred to Created after broker WAN drop. Skipping child orders until recovery.",
+                trade_group_id=trade_group_id,
             )
             return None
         return updated_entry
@@ -271,6 +341,8 @@ async def process_trade_group(
     trade_group_id: str,
     notifier: TelegramNotifier,
     config: Config,
+    is_broker_connected: Callable[[], bool] | None = None,
+    broker_connected_event: asyncio.Event | None = None,
 ) -> None:
     """
     Verarbeitet eine einzelne Trade-Gruppe aus der Queue.
@@ -308,6 +380,7 @@ async def process_trade_group(
             notifier=notifier,
             config=config,
             placed_orders=placed_orders,
+            is_broker_connected=is_broker_connected,
         )
         if not validated_entry:
             return
@@ -323,6 +396,8 @@ async def process_trade_group(
             notifier,
             config,
             placed_orders,
+            is_broker_connected=is_broker_connected,
+            broker_connected_event=broker_connected_event,
         )
 
         if placed_orders:
@@ -1031,6 +1106,7 @@ async def _transmit_entry_order(
     notifier: TelegramNotifier,
     config: Config,
     placed_orders: list[OrderRow],
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> OrderRow | None:
     """Weist dem Entry eine TWS Order-ID zu, aktualisiert die DB und übermittelt an TWS."""
     async with ORDER_ID_LOCK:
@@ -1073,9 +1149,17 @@ async def _transmit_entry_order(
         tws_order_id,
         notifier,
         config=config,
+        is_broker_connected=is_broker_connected,
     )
     if not success:
-        return dataclasses.replace(entry_order, status="Error")
+        async with db.execute(
+            "SELECT status FROM orders WHERE order_id = ?", (tws_order_id,)
+        ) as cursor:
+            status_row = await cursor.fetchone()
+        resolved_status = (
+            str(status_row["status"]) if status_row is not None else "Error"
+        )
+        return dataclasses.replace(entry_order, status=resolved_status)
 
     placed_orders.append(entry_order)
     await asyncio.sleep(config.app.order_rate_limit_s)
@@ -1090,6 +1174,7 @@ async def _process_entry_order(
     notifier: TelegramNotifier,
     config: Config,
     placed_orders: list[OrderRow],
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> OrderRow | None:
     """Valideiert Cushion und Margin, weist dem Entry eine TWS Order-ID zu und übermittelt an TWS."""
     success, entry_order = await _verify_margin_and_cushion(
@@ -1106,6 +1191,7 @@ async def _process_entry_order(
         notifier,
         config,
         placed_orders,
+        is_broker_connected=is_broker_connected,
     )
 
 
@@ -1151,6 +1237,8 @@ async def _process_child_orders(
     notifier: TelegramNotifier,
     config: Config,
     placed_orders: list[OrderRow],
+    is_broker_connected: Callable[[], bool] | None = None,
+    broker_connected_event: asyncio.Event | None = None,
 ) -> None:
     """Verarbeitet die verbleibenden untergeordneten Orders (SL, TP, EXIT)."""
     created_children = [child for child in child_orders if child.status == "Created"]
@@ -1166,6 +1254,8 @@ async def _process_child_orders(
             notifier,
             config,
             sibling_orders=child_orders,
+            is_broker_connected=is_broker_connected,
+            broker_connected_event=broker_connected_event,
         )
         if success:
             placed_orders.append(updated_child)
@@ -1246,6 +1336,8 @@ async def _place_single_child_order(
     notifier: TelegramNotifier,
     config: Config,
     sibling_orders: Sequence[OrderRow] = (),
+    is_broker_connected: Callable[[], bool] | None = None,
+    broker_connected_event: asyncio.Event | None = None,
 ) -> tuple[bool, OrderRow]:
     """Bereitet eine einzelne untergeordnete Order vor und übermittelt sie an TWS."""
     logger.info(
@@ -1253,6 +1345,14 @@ async def _place_single_child_order(
         bracket_role=child.bracket_role,
         trade_group_id=child.trade_group_id,
     )
+
+    if is_broker_connected is not None and not is_broker_connected():
+        await _wait_for_broker_connection(
+            interactive_brokers=interactive_brokers,
+            trade_group_id=child.trade_group_id,
+            is_broker_connected=is_broker_connected,
+            broker_connected_event=broker_connected_event,
+        )
 
     if is_post_fill and child.bracket_role in ("SL", "TP", "EXIT"):
         should_continue, child = await _adjust_exit_order_quantity(
@@ -1310,6 +1410,7 @@ async def _place_single_child_order(
         tws_order_id,
         notifier,
         config=config,
+        is_broker_connected=is_broker_connected,
     )
     if not success:
         child = dataclasses.replace(child, status="Error")
@@ -1345,6 +1446,59 @@ def _is_inactive_child_waiting_for_parent(trade: Trade, ib_order: Order) -> bool
     return not has_actual_error
 
 
+async def _handle_unconfirmed_submission(
+    db: aiosqlite.Connection,
+    order_row: OrderRow,
+    tws_order_id: int,
+    notifier: TelegramNotifier,
+    config: Config | None,
+) -> bool:
+    """Behandelt eine wegen WAN-Verlust unbestätigte Order (PendingSubmit, perm_id=0)."""
+    max_retries = config.app.max_retries if config is not None else 3
+    if order_row.retry_count < max_retries:
+        logger.warning(
+            "Order unconfirmed during broker WAN outage (PendingSubmit, perm_id=0); resetting to Created for retry.",
+            order_id=tws_order_id,
+            symbol=order_row.symbol,
+            trade_group_id=order_row.trade_group_id,
+            retry_count=order_row.retry_count + 1,
+        )
+        async with transaction(db):
+            await db.execute(
+                """
+                UPDATE orders
+                SET status = 'Created', perm_id = NULL, transmitted_at = NULL, retry_count = retry_count + 1
+                WHERE order_id = ?
+                """,
+                (tws_order_id,),
+            )
+        return False
+
+    logger.error(
+        "Order unconfirmed during broker WAN outage and max retries exceeded. Marking as Error.",
+        order_id=tws_order_id,
+        symbol=order_row.symbol,
+        max_retries=max_retries,
+    )
+    async with transaction(db):
+        await db.execute(
+            "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+            (tws_order_id,),
+        )
+    await notifier.send_order_failed(
+        order_id=tws_order_id,
+        tws_code=1100,
+        reason=(
+            f"Order blieb bei Broker-Verbindungsverlust unbestätigt (perm_id=0) "
+            f"und Retry-Limit ({max_retries}) wurde überschritten."
+        ),
+        symbol=order_row.symbol,
+        bracket_role=order_row.bracket_role,
+        is_fatal=True,
+    )
+    return False
+
+
 async def _place_and_verify_order(
     db: aiosqlite.Connection,
     interactive_brokers: IB,
@@ -1354,8 +1508,9 @@ async def _place_and_verify_order(
     tws_order_id: int,
     notifier: TelegramNotifier,
     config: Config | None = None,
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> bool:
-    """Sendet die Order und prüft auf Fehler (z. B. Read-Only Modus)."""
+    """Sendet die Order und prüft auf Fehler (z. B. Read-Only Modus oder WAN-Verlust)."""
     trade = interactive_brokers.placeOrder(contract, ib_order)
 
     await _wait_for_order_submission(trade)
@@ -1384,6 +1539,22 @@ async def _place_and_verify_order(
             interactive_brokers=interactive_brokers,
             config=config,
             ib_order=ib_order,
+        )
+
+    broker_connected = (
+        is_broker_connected() if is_broker_connected is not None else True
+    )
+    perm_id_value = getattr(getattr(trade, "order", None), "permId", None)
+    perm_id = perm_id_value if isinstance(perm_id_value, int) else None
+    transmit_flag = bool(getattr(ib_order, "transmit", True))
+    if should_abort_unconfirmed_submission(
+        tws_status=str(getattr(trade.orderStatus, "status", "")),
+        perm_id=perm_id,
+        transmit=transmit_flag,
+        broker_connected=broker_connected,
+    ):
+        return await _handle_unconfirmed_submission(
+            db, order_row, tws_order_id, notifier, config
         )
 
     return True

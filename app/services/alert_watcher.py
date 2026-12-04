@@ -71,6 +71,10 @@ async def alert_watcher(
                 await check_hanging_orders(db, notifier, state, threshold_minutes=10)
                 # 4. Archivierte Fehlerdateien (.err) Check
                 await check_archived_error_files(resolved_archive_dir, notifier, state)
+                # 5. Unbestätigte Submitted-Orders (perm_id=0) Check (24/7 Mo-Fr)
+                await check_unconfirmed_submitted_orders(
+                    db, notifier, state, threshold_minutes=5
+                )
             finally:
                 await db.close()
         except Exception as exception:
@@ -87,6 +91,7 @@ async def order_status_sync_loop(
     trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]],
     config: Config,
     interval_seconds: int = 300,
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> None:
     """
     Asynchroner Hintergrunddienst für den periodischen Order-Zustandsabgleich.
@@ -112,6 +117,7 @@ async def order_status_sync_loop(
                     notifier=notifier,
                     trigger_settlement_callback=trigger_settlement_callback,
                     config=config,
+                    is_broker_connected=is_broker_connected,
                 )
             finally:
                 await db.close()
@@ -303,6 +309,7 @@ class AlertState:
         self.reported_error_files: set[str] = set()
         self.reported_hanging_order_ids: set[int] = set()
         self.hanging_orders_first_seen: dict[int, datetime] = {}
+        self.reported_unconfirmed_order_ids: set[int] = set()
 
     def is_order_reported(self, order_id: int) -> bool:
         """Gibt an, ob die Order bereits gemeldet wurde."""
@@ -355,6 +362,22 @@ class AlertState:
             oid
             for oid in self.reported_hanging_order_ids
             if oid in active_created_order_ids
+        }
+
+    def is_unconfirmed_order_reported(self, order_id: int) -> bool:
+        """Gibt an, ob die unbestätigte Order (perm_id=0) bereits gemeldet wurde."""
+        return order_id in self.reported_unconfirmed_order_ids
+
+    def mark_unconfirmed_order_reported(self, order_id: int) -> None:
+        """Markiert die unbestätigte Order (perm_id=0) als gemeldet."""
+        self.reported_unconfirmed_order_ids.add(order_id)
+
+    def prune_unconfirmed_orders(self, active_unconfirmed_order_ids: set[int]) -> None:
+        """Entfernt Orders, die inzwischen bestätigt oder abgeschlossen wurden."""
+        self.reported_unconfirmed_order_ids = {
+            oid
+            for oid in self.reported_unconfirmed_order_ids
+            if oid in active_unconfirmed_order_ids
         }
 
 
@@ -464,6 +487,106 @@ async def check_hanging_orders(
                 state.mark_hanging_order_reported(order_id)
     except Exception as exception:
         logger.error("Error during hanging orders check", error=str(exception))
+
+
+async def check_unconfirmed_submitted_orders(
+    db: aiosqlite.Connection,
+    notifier: TelegramNotifier,
+    state: AlertState,
+    threshold_minutes: int = 5,
+    current_time: datetime | None = None,
+) -> None:
+    """Prüft Mo-Fr rund um die Uhr auf 'Submitted'-Orders ohne IBKR-Bestätigung (perm_id=0/NULL)."""
+    now_utc = (
+        datetime.now(UTC)
+        if current_time is None
+        else (
+            current_time.replace(tzinfo=UTC)
+            if current_time.tzinfo is None
+            else current_time.astimezone(UTC)
+        )
+    )
+    if now_utc.weekday() >= 5:
+        return
+
+    threshold_delta = timedelta(minutes=threshold_minutes)
+    active_unconfirmed_ids: set[int] = set()
+    orders_to_alert: list[tuple[int, str, str, str, str]] = []
+
+    try:
+        query = """
+            SELECT order_id, trade_group_id, symbol, bracket_role, order_type, transmitted_at
+            FROM orders
+            WHERE status = 'Submitted'
+              AND (perm_id IS NULL OR perm_id = 0)
+              AND transmitted_at IS NOT NULL
+        """
+        async with db.execute(query) as cursor:
+            async for row in cursor:
+                order_id = int(row["order_id"])
+                active_unconfirmed_ids.add(order_id)
+                transmitted_raw = row["transmitted_at"]
+                if not transmitted_raw:
+                    continue
+                try:
+                    transmitted_utc = datetime.fromisoformat(str(transmitted_raw))
+                    if transmitted_utc.tzinfo is None:
+                        transmitted_utc = transmitted_utc.replace(tzinfo=UTC)
+                    else:
+                        transmitted_utc = transmitted_utc.astimezone(UTC)
+                except ValueError:
+                    continue
+
+                if (
+                    now_utc - transmitted_utc >= threshold_delta
+                    and not state.is_unconfirmed_order_reported(order_id)
+                ):
+                    orders_to_alert.append(
+                        (
+                            order_id,
+                            str(row["trade_group_id"]),
+                            str(row["symbol"]),
+                            str(row["bracket_role"]),
+                            str(row["order_type"]),
+                        )
+                    )
+
+        state.prune_unconfirmed_orders(active_unconfirmed_ids)
+
+        for (
+            order_id,
+            trade_group_id,
+            symbol,
+            bracket_role,
+            order_type,
+        ) in orders_to_alert:
+            logger.warning(
+                "Unconfirmed submitted order detected (perm_id=0/NULL)",
+                order_id=order_id,
+                trade_group_id=trade_group_id,
+                symbol=symbol,
+                threshold_minutes=threshold_minutes,
+            )
+            message = build_tree_message(
+                title="UNBESTÄTIGTE ORDER (perm_id=0)",
+                context=symbol,
+                emoji="⚠️",
+                rows=[
+                    ("Order-ID", f"<code>{order_id}</code>"),
+                    ("Typ / Rolle", f"<code>{order_type}</code> ({bracket_role})"),
+                    ("Trade-Gruppe", f"<code>{trade_group_id}</code>"),
+                    (
+                        "Hinweis",
+                        f"Order steht seit über {threshold_minutes} Min. auf 'Submitted' ohne IBKR-Bestätigung (perm_id=0). Bitte in TWS prüfen!",
+                    ),
+                ],
+            )
+            if await notifier.send_message(message):
+                state.mark_unconfirmed_order_reported(order_id)
+    except Exception as exception:
+        logger.error(
+            "Error during unconfirmed submitted orders check", error=str(exception)
+        )
 
 
 async def _fetch_submitted_orders(

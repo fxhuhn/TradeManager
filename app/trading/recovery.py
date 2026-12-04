@@ -34,6 +34,36 @@ from app.trading.order_builder import (
 logger = structlog.get_logger()
 
 
+def should_requeue_unconfirmed_order(
+    order_status: str,
+    perm_id: int | None,
+    transmitted_at: str | None,
+    now_utc: datetime,
+    grace_period_seconds: int = 30,
+) -> bool:
+    """
+    Prüft, ob eine lokal als 'Submitted' geführte Order ohne perm_id, die bei TWS fehlt,
+    die Grace-Period überschritten hat und als unbestätigt neu eingereiht werden soll.
+    """
+    if order_status != "Submitted":
+        return False
+    if perm_id is not None and perm_id > 0:
+        return False
+    if not transmitted_at:
+        return True
+    try:
+        parsed_time = datetime.fromisoformat(transmitted_at)
+    except ValueError:
+        return True
+    if parsed_time.tzinfo is None:
+        parsed_time = parsed_time.replace(tzinfo=UTC)
+    now_normalized = (
+        now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    )
+    elapsed_seconds = (now_normalized - parsed_time).total_seconds()
+    return elapsed_seconds >= grace_period_seconds
+
+
 async def run_recovery(
     database_connection: aiosqlite.Connection,
     interactive_brokers_session: IB,
@@ -41,6 +71,7 @@ async def run_recovery(
     notifier: TelegramNotifier,
     trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]],
     config: Config,
+    is_broker_connected: Callable[[], bool] | None = None,
 ) -> None:
     """
     Führt die Recovery-Phase beim Start der Anwendung durch.
@@ -55,15 +86,34 @@ async def run_recovery(
         logger.warning("Recovery skipped: IBKR session is not connected.")
         return
 
+    if is_broker_connected is not None and not is_broker_connected():
+        logger.warning(
+            "Recovery skipped: Broker WAN connection is inactive (Error 1100/2110)."
+        )
+        return
+
     logger.debug("Starting recovery phase")
 
-    await fetch_active_orders(interactive_brokers_session, config.tws.request_timeout_s)
+    active_trades = await fetch_active_orders(
+        interactive_brokers_session, config.tws.request_timeout_s
+    )
+    if active_trades is None:
+        logger.warning(
+            "Recovery aborted: Timeout fetching active orders from TWS (preventing false ghost cancellations)."
+        )
+        return
+
     await fetch_completed_orders(
         interactive_brokers_session, config.tws.completed_orders_timeout_s
     )
 
     tws_active_orders = {
-        trade.order.orderId: trade for trade in interactive_brokers_session.openTrades()
+        trade.order.orderId: trade
+        for trade in active_trades
+        if not (
+            getattr(trade.orderStatus, "status", "") == "PendingSubmit"
+            and (getattr(trade.order, "permId", 0) or 0) == 0
+        )
     }
     tws_completed_orders = {
         trade.order.orderId: trade
@@ -82,6 +132,7 @@ async def run_recovery(
         interactive_brokers_session=interactive_brokers_session,
         notifier=notifier,
         trigger_settlement_callback=trigger_settlement_callback,
+        max_retries=config.app.max_retries,
     )
 
     for trade_group_id in groups_to_requeue:
@@ -101,14 +152,20 @@ async def run_recovery(
     logger.debug("Recovery phase completed")
 
 
-async def fetch_active_orders(interactive_brokers: IB, timeout_seconds: float) -> None:
-    """Ruft offene Orders aktiv von TWS ab."""
+async def fetch_active_orders(
+    interactive_brokers: IB, timeout_seconds: float
+) -> list[Trade] | None:
+    """Ruft offene Orders aktiv von TWS ab und liefert die bestätigte Antwortliste zurück."""
     try:
-        await asyncio.wait_for(
+        result = await asyncio.wait_for(
             interactive_brokers.reqOpenOrdersAsync(), timeout=timeout_seconds
         )
+        if isinstance(result, list):
+            return result
+        return list(interactive_brokers.openTrades())
     except TimeoutError:
         logger.warning("Timeout waiting for active orders from TWS")
+        return None
 
 
 async def fetch_completed_orders(
@@ -150,9 +207,11 @@ async def _reconcile_orders(
     interactive_brokers_session: IB,
     notifier: TelegramNotifier,
     trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]],
+    max_retries: int = 3,
 ) -> set[str]:
     """Gleicht die ausstehenden lokalen Orders ab und gibt neu einzureihende Trade-Gruppen zurück."""
     groups_to_requeue: set[str] = set()
+    now_utc = datetime.now(UTC)
 
     for order in local_orders:
         order_id = order.order_id
@@ -185,6 +244,9 @@ async def _reconcile_orders(
                 interactive_brokers_session=interactive_brokers_session,
                 notifier=notifier,
                 trigger_settlement_callback=trigger_settlement_callback,
+                groups_to_requeue=groups_to_requeue,
+                now_utc=now_utc,
+                max_retries=max_retries,
             )
         elif order.status == "Created":
             await _recover_created_order(
@@ -194,6 +256,73 @@ async def _reconcile_orders(
                 groups_to_requeue=groups_to_requeue,
             )
     return groups_to_requeue
+
+
+async def _handle_unconfirmed_missing_order(
+    database_connection: aiosqlite.Connection,
+    order: OrderRow,
+    notifier: TelegramNotifier,
+    groups_to_requeue: set[str],
+    now_utc: datetime,
+    max_retries: int,
+) -> None:
+    """Behandelt eine als 'Submitted' geführte Order ohne perm_id, die bei TWS fehlt."""
+    if not should_requeue_unconfirmed_order(
+        order_status=order.status,
+        perm_id=order.perm_id,
+        transmitted_at=order.transmitted_at,
+        now_utc=now_utc,
+    ):
+        logger.info(
+            "Recovery: Unconfirmed order still within grace period; deferring action.",
+            order_id=order.order_id,
+            symbol=order.symbol,
+            transmitted_at=order.transmitted_at,
+        )
+        return
+
+    if order.retry_count < max_retries:
+        logger.warning(
+            "Recovery: Unconfirmed order (perm_id=0/NULL) missing in TWS after grace period. Resetting to Created for re-transmission.",
+            order_id=order.order_id,
+            symbol=order.symbol,
+            trade_group_id=order.trade_group_id,
+            retry_count=order.retry_count + 1,
+        )
+        async with transaction(database_connection):
+            await database_connection.execute(
+                """
+                UPDATE orders
+                SET status = 'Created', perm_id = NULL, transmitted_at = NULL, retry_count = retry_count + 1
+                WHERE order_id = ? AND status = 'Submitted' AND (perm_id IS NULL OR perm_id = 0)
+                """,
+                (order.order_id,),
+            )
+        groups_to_requeue.add(order.trade_group_id)
+        return
+
+    logger.error(
+        "Recovery: Unconfirmed order exceeded max retries. Marking as Error.",
+        order_id=order.order_id,
+        symbol=order.symbol,
+        max_retries=max_retries,
+    )
+    async with transaction(database_connection):
+        await database_connection.execute(
+            "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+            (order.order_id,),
+        )
+    await notifier.send_order_failed(
+        order_id=order.order_id,
+        tws_code=1100,
+        reason=(
+            f"Unbestätigte Order (perm_id=0) fehlte in TWS und hat das Retry-Limit "
+            f"({max_retries}) überschritten."
+        ),
+        symbol=order.symbol,
+        bracket_role=order.bracket_role,
+        is_fatal=True,
+    )
 
 
 async def _recover_submitted_order(
@@ -207,6 +336,9 @@ async def _recover_submitted_order(
     interactive_brokers_session: IB,
     notifier: TelegramNotifier,
     trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]],
+    groups_to_requeue: set[str] | None = None,
+    now_utc: datetime | None = None,
+    max_retries: int = 3,
 ) -> None:
     """Gleicht den Zustand einer lokalen Submitted/PreSubmitted Order mit TWS ab."""
     if tws_active:
@@ -237,6 +369,21 @@ async def _recover_submitted_order(
         if was_recovered:
             return
 
+    if (
+        order.status == "Submitted"
+        and (order.perm_id is None or order.perm_id == 0)
+        and groups_to_requeue is not None
+    ):
+        await _handle_unconfirmed_missing_order(
+            database_connection=database_connection,
+            order=order,
+            notifier=notifier,
+            groups_to_requeue=groups_to_requeue,
+            now_utc=now_utc if now_utc is not None else datetime.now(UTC),
+            max_retries=max_retries,
+        )
+        return
+
     await _cancel_ghost_order(database_connection, order, notifier)
 
 
@@ -251,7 +398,8 @@ async def _sync_active_order_status(
     tws_status = tws_active.orderStatus.status
     mapped_status = "PreSubmitted" if tws_status == "PreSubmitted" else "Submitted"
 
-    if order.perm_id == perm_id and order.status == mapped_status:
+    effective_perm_id = perm_id if perm_id and perm_id > 0 else order.perm_id
+    if order.perm_id == effective_perm_id and order.status == mapped_status:
         return
 
     logger.info(
@@ -262,7 +410,7 @@ async def _sync_active_order_status(
     )
     async with transaction(database_connection):
         await database_connection.execute(
-            "UPDATE orders SET perm_id = ?, status = ? WHERE order_id = ?",
+            "UPDATE orders SET perm_id = COALESCE(NULLIF(?, 0), perm_id), status = ? WHERE order_id = ?",
             (perm_id, mapped_status, order_id),
         )
 
@@ -435,7 +583,7 @@ async def _recover_created_order(
         )
         async with transaction(database_connection):
             await database_connection.execute(
-                "UPDATE orders SET status = ?, perm_id = ? WHERE order_id = ?",
+                "UPDATE orders SET status = ?, perm_id = COALESCE(NULLIF(?, 0), perm_id) WHERE order_id = ?",
                 (mapped_status, perm_id, order_id),
             )
 
