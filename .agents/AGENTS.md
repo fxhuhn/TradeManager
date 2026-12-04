@@ -17,10 +17,20 @@
 Before performing ANY work that touches, reads, analyzes, or reasons about code
 in this workspace, you **MUST** execute these steps IN ORDER:
 
-### Step 1 — Architecture Inspection (ALWAYS REQUIRED)
+### Operational & Status Exemption (FAST-PATH)
 
-You **MUST** read **BOTH** architecture documents using the `view_file` tool
-before any other file access or code reasoning:
+> [!IMPORTANT]
+> For **read-only production inspection and operational monitoring** (such as invoking `/status`, querying logs with `dozzle_cli.py`, running database queries via `croc_cli.py`, or checking container/broker states), **Steps 1 and 2 are EXEMPT**:
+> - Do **NOT** read `architecture.md` or `references/architecture.md`.
+> - Directly execute the mandatory inspection CLI in a single, token-minimal turn:
+>   ```bash
+>   python3 .agents/plugins/dozzle-mcp/scripts/dozzle_cli.py status
+>   ```
+> - *Rationale*: Operational status checks inspect runtime state, not codebase architecture. Bypassing Step 1 saves over 15,000 tokens and delivers status reports in < 1.5 seconds.
+
+### Step 1 — Architecture Inspection (ALWAYS REQUIRED FOR CODE TASKS)
+
+For any task that reads, analyzes, refactors, implements, or modifies repository source code, you **MUST** read **BOTH** architecture documents using the `view_file` tool before any other file access or code reasoning:
 
 1. **High-Level System Architecture**: `architecture.md`
    — Component interactions, sequence diagrams, system boundaries
@@ -57,17 +67,18 @@ constraints and invariants established in the architecture documents and skills.
 
 ## Code Modification Verification Invariant
 
-Before concluding any task that modifies Python code or creating a commit, you **MUST** run the test suite or quality pipeline runner:
+Before concluding any task that modifies production Python code (`app/`) or test suites (`tests/`), or before creating a git commit, you **MUST** run the test suite or quality pipeline runner:
 ```bash
-python .agents/skills/python-craftsman/scripts/run_quality_gates.py
+python3 .agents/skills/python-craftsman/scripts/run_quality_gates.py
 ```
-A task modifying code is NEVER complete if tests fail or if the quality pipeline fails.
+A task modifying application code is NEVER complete if tests fail or if the quality pipeline fails.
+*Exemption*: Pure tooling/plugin maintenance (e.g. scripts inside `.agents/plugins/` or `.agents/workflows/` or configuration files) does not require running the full 5-gate application test runner unless application code in `app/` is affected.
 
 ## Production Inspection & Log Analysis Invariant (MANDATORY)
 
 When querying, inspecting, or analyzing the production environment (containers, logs, metrics):
 - **EXECUTION PATHS (STRICT PRIORITY)**:
-  1. **PRIMARY PATH (DETERMINISTIC & MANDATORY DEFAULT)**: Always execute the permanent plugin CLI directly via shell:
+  1. **PRIMARY PATH (DETERMINISTIC & MANDATORY DEFAULT)**: Always execute the permanent plugin CLI directly via shell in a single turn without preliminary architecture inspection:
      ```bash
      python3 .agents/plugins/dozzle-mcp/scripts/dozzle_cli.py status
      python3 .agents/plugins/dozzle-mcp/scripts/dozzle_cli.py list
