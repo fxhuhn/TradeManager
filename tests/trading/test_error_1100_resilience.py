@@ -665,3 +665,444 @@ async def test_check_unconfirmed_submitted_orders_alerts_outside_us_hours_and_de
         current_time=now_utc,
     )
     assert state.is_unconfirmed_order_reported(2596) is False
+
+
+@pytest.mark.asyncio
+async def test_handle_unconfirmed_submission_marks_error_when_max_retries_exceeded(
+    db: aiosqlite.Connection,
+    test_config: Config,
+) -> None:
+    """Überschreitet retry_count max_retries bei WAN-Abbruch, wird Order auf Error gesetzt und alarmiert."""
+    # Arrange
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, perm_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, target_price,
+            tif, strategy_name, status, retry_count, transmitted_at
+        ) VALUES (
+            2610, NULL, NULL, '1908_AAPL', 'U19605236', 'EXIT',
+            'AAPL', 'STK', 'SMART', 'SELL', 14, 'MOC', NULL,
+            'DAY', 'TurnoverTiming_0.5', 'Submitted', 3, '2026-12-04 05:16:06'
+        )
+        """
+    )
+    await db.commit()
+
+    ib_order = Order(action="SELL", totalQuantity=14, orderType="MOC", transmit=True)
+    ib_order.orderId = 2610
+    ib_order.permId = 0
+    trade = Trade(
+        contract=Contract(
+            symbol="AAPL", secType="STK", exchange="SMART", currency="USD"
+        ),
+        order=ib_order,
+        orderStatus=OrderStatus(orderId=2610, status="PendingSubmit"),
+    )
+    ib = MagicMock()
+    ib.placeOrder.return_value = trade
+    notifier = _make_mock_notifier()
+    order_row = _make_sample_order_row(order_id=2610, status="Submitted", retry_count=3)
+
+    # Act
+    from unittest.mock import patch
+
+    with patch("app.trading.worker._wait_for_order_submission", new=AsyncMock()):
+        success = await _place_and_verify_order(
+            db=db,
+            interactive_brokers=ib,
+            contract=trade.contract,
+            ib_order=ib_order,
+            order_row=order_row,
+            tws_order_id=2610,
+            notifier=notifier,
+            config=test_config,
+            is_broker_connected=lambda: False,
+        )
+
+    # Assert
+    assert success is False
+    async with db.execute("SELECT status FROM orders WHERE order_id = 2610") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    assert row["status"] == "Error"
+    notifier.send_order_failed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ensure_entry_order_submitted_preserves_children_when_entry_deferred_to_created(
+    db: aiosqlite.Connection,
+    test_config: Config,
+) -> None:
+    """Wird ENTRY wegen WAN-Verlust auf Created zurückgesetzt, bleiben Child-Orders unberührt Created."""
+    # Arrange
+    from unittest.mock import patch
+
+    from app.trading.worker import _ensure_entry_order_submitted
+
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, perm_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, target_price,
+            tif, strategy_name, status, retry_count
+        ) VALUES
+        (-1, NULL, NULL, 'TG_DEFER', 'U19605236', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'LMT', '200.0', 'DAY', 'S1', 'Created', 0),
+        (-2, NULL, -1, 'TG_DEFER', 'U19605236', 'SL', 'AAPL', 'STK', 'SMART', 'SELL', 10, 'STP', '190.0', 'GTC', 'S1', 'Created', 0)
+        """
+    )
+    await db.commit()
+
+    entry_row = _make_sample_order_row(order_id=-1, status="Created")
+    child_row = _make_sample_order_row(order_id=-2, status="Created")
+    deferred_entry = _make_sample_order_row(order_id=2615, status="Created")
+
+    # Act
+    with patch(
+        "app.trading.worker._process_entry_order",
+        new=AsyncMock(return_value=deferred_entry),
+    ):
+        result = await _ensure_entry_order_submitted(
+            db=db,
+            interactive_brokers=MagicMock(),
+            entry_order=entry_row,
+            child_orders=[child_row],
+            trade_group_id="TG_DEFER",
+            notifier=_make_mock_notifier(),
+            config=test_config,
+            placed_orders=[],
+            is_broker_connected=lambda: False,
+        )
+
+    # Assert
+    assert result is None
+    async with db.execute("SELECT status FROM orders WHERE order_id = -2") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    assert row["status"] == "Created"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_broker_connection_fallback_sleep_without_event() -> None:
+    """Prüft Fallback auf asyncio.sleep(5.0), wenn kein broker_connected_event übergeben wurde."""
+    # Arrange
+    from unittest.mock import patch
+
+    from app.trading.worker import _wait_for_broker_connection
+
+    ib = MagicMock()
+    ib.isConnected.return_value = True
+    wan_states = [False, True]
+
+    # Act
+    with patch("asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        await _wait_for_broker_connection(
+            interactive_brokers=ib,
+            trade_group_id="TG_SLEEP",
+            is_broker_connected=lambda: wan_states.pop(0),
+            broker_connected_event=None,
+        )
+
+    # Assert
+    mock_sleep.assert_awaited_once_with(5.0)
+
+
+@pytest.mark.asyncio
+async def test_recovery_marks_unconfirmed_order_error_when_max_retries_exceeded(
+    db: aiosqlite.Connection,
+    test_config: Config,
+) -> None:
+    """Recovery setzt unbestätigte Order (perm_id=0) auf Error, wenn max_retries erreicht ist."""
+    # Arrange
+    old_ts = (datetime.now(UTC) - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, perm_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, target_price,
+            tif, strategy_name, status, retry_count, transmitted_at
+        ) VALUES (
+            2620, 0, NULL, '1908_AAPL', 'U19605236', 'EXIT',
+            'AAPL', 'STK', 'SMART', 'SELL', 14, 'MOC', NULL,
+            'DAY', 'TurnoverTiming_0.5', 'Submitted', 3, ?
+        )
+        """,
+        (old_ts,),
+    )
+    await db.commit()
+
+    ib = MagicMock()
+    ib.isConnected.return_value = True
+    ib.reqOpenOrdersAsync = AsyncMock(return_value=[])
+    ib.reqCompletedOrdersAsync = AsyncMock(return_value=[])
+    ib.openTrades.return_value = []
+    ib.trades.return_value = []
+    ib.positions.return_value = []
+
+    queue: asyncio.Queue[str] = asyncio.Queue()
+    notifier = _make_mock_notifier()
+
+    # Act
+    await run_recovery(
+        database_connection=db,
+        interactive_brokers_session=ib,
+        queue=queue,
+        notifier=notifier,
+        trigger_settlement_callback=AsyncMock(),
+        config=test_config,
+        is_broker_connected=lambda: True,
+    )
+
+    # Assert
+    assert queue.empty()
+    async with db.execute("SELECT status FROM orders WHERE order_id = 2620") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    assert row["status"] == "Error"
+    notifier.send_order_failed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_check_unconfirmed_submitted_orders_handles_invalid_timestamp_and_db_error(
+    db: aiosqlite.Connection,
+) -> None:
+    """Prüft Fehlertoleranz bei ungültigem transmitted_at und DB-Exceptions."""
+    # Arrange
+    now_utc = datetime(2026, 12, 4, 10, 0, 0, tzinfo=UTC)
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, perm_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, target_price,
+            tif, strategy_name, status, retry_count, transmitted_at
+        ) VALUES (
+            2625, 0, NULL, '1908_AAPL', 'U19605236', 'EXIT',
+            'AAPL', 'STK', 'SMART', 'SELL', 14, 'MOC', NULL,
+            'DAY', 'TurnoverTiming_0.5', 'Submitted', 0, 'not-a-timestamp'
+        )
+        """
+    )
+    await db.commit()
+
+    notifier = _make_mock_notifier()
+    state = AlertState()
+
+    # Act 1: Ungültiger Timestamp wird übersprungen
+    await check_unconfirmed_submitted_orders(
+        db=db,
+        notifier=notifier,
+        state=state,
+        threshold_minutes=5,
+        current_time=now_utc,
+    )
+    notifier.send_message.assert_not_awaited()
+
+    # Act 2: DB-Fehler wird sauber abgefangen
+    broken_db = MagicMock()
+    broken_db.execute.side_effect = RuntimeError("DB failure")
+    await check_unconfirmed_submitted_orders(
+        db=broken_db,
+        notifier=notifier,
+        state=state,
+        threshold_minutes=5,
+        current_time=now_utc,
+    )
+    notifier.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_wan_check_and_flex_sync_callback(
+    test_config: Config,
+) -> None:
+    """Prüft _is_broker_connected, run_recovery_callback WAN-Skip und run_flex_sync_callback."""
+    # Arrange
+    from dataclasses import replace
+    from decimal import Decimal
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from app.core.config import FlexQueryConfig
+    from app.main import TradingSystemOrchestrator
+    from app.services.flex_query.service import ReconciliationReport
+
+    ib = MagicMock()
+    ib.isConnected.return_value = True
+    orchestrator = TradingSystemOrchestrator(
+        config=test_config,
+        root_directory_path=Path("."),
+        database_path=Path(":memory:"),
+        interactive_brokers=ib,
+        notifier=_make_mock_notifier(),
+        queue=asyncio.Queue(),
+        container_manager=MagicMock(),
+        telegram_bot=MagicMock(),
+    )
+
+    # Ohne callbacks_manager -> Fallback auf ib.isConnected()
+    assert orchestrator._is_broker_connected() is True
+
+    # Mit callbacks_manager im WAN-Ausfall -> Recovery übersprungen
+    mock_cb = MagicMock()
+    mock_cb.is_broker_connected = False
+    orchestrator.callbacks_manager = mock_cb
+    assert orchestrator._is_broker_connected() is False
+    with patch("app.main.run_recovery", new=AsyncMock()) as mock_recovery:
+        await orchestrator.run_recovery_callback()
+        mock_recovery.assert_not_awaited()
+
+    # Flex-Sync ohne Token -> Fehlermeldung
+    no_token_msg = await orchestrator.run_flex_sync_callback()
+    assert "nicht hinterlegt" in no_token_msg
+
+    # Flex-Sync mit Token & Query-ID -> formatierter Bericht
+    orchestrator.config = replace(
+        test_config,
+        flex_query=FlexQueryConfig(token="tok123", query_id="999"),
+    )
+    fake_db = MagicMock()
+    fake_db.close = AsyncMock()
+    orchestrator.create_database_connection = AsyncMock(return_value=fake_db)  # type: ignore[method-assign]
+
+    report = ReconciliationReport(
+        account_id="U19605236",
+        from_date="2026-12-04",
+        to_date="2026-12-04",
+        total_parsed=3,
+        inserted_count=2,
+        skipped_duplicate_count=1,
+        allocated_to_trades_count=1,
+        account_level_count=1,
+        total_trade_adjustments_base=Decimal("-1.50"),
+        total_account_expenses_base=Decimal("-2.00"),
+        reconciled_trades_count=1,
+        settled_trades_count=1,
+    )
+    with patch(
+        "app.services.flex_query.service.FlexReconciliationService.sync_and_reconcile",
+        new=AsyncMock(return_value=report),
+    ):
+        ok_msg = await orchestrator.run_flex_sync_callback()
+
+    # Assert
+    assert "Flex-Sync erfolgreich" in ok_msg
+    assert "1 Fills abgeglichen" in ok_msg
+    fake_db.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_telegram_command_listener_polling_loop_backoff_and_cancel(
+    test_config: Config,
+) -> None:
+    """Prüft start_polling inkl. Update-Dispatch, Token-Redaction bei Fehler und CancelledError."""
+    # Arrange
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from app.core.config import TelegramConfig
+    from app.services.telegram_bot import TelegramCommandListener
+
+    active_config = replace(
+        test_config,
+        telegram=TelegramConfig(
+            bot_token="123456:REAL_TOKEN_XYZ",
+            chat_id="999999",
+            enable_commands=True,
+            rate_limit_delay_s=0.0,
+            request_timeout_s=5.0,
+            docker_socket_path="/nonexistent/docker.sock",
+        ),
+    )
+    listener = TelegramCommandListener(
+        config=active_config,
+        notifier=_make_mock_notifier(),
+        container_manager=MagicMock(),
+        trigger_reconnect_callback=AsyncMock(),
+        status_provider_callback=AsyncMock(return_value="OK"),
+    )
+
+    call_count = 0
+
+    async def fake_fetch_updates() -> list[dict[str, object]]:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return [{"update_id": 1}]
+        if call_count == 2:
+            raise RuntimeError("HTTP error with 123456:REAL_TOKEN_XYZ")
+        raise asyncio.CancelledError()
+
+    # Act
+    with (
+        patch.object(
+            listener, "_register_bot_commands", new=AsyncMock(return_value=True)
+        ),
+        patch.object(listener, "_fetch_updates", side_effect=fake_fetch_updates),
+        patch.object(
+            listener, "_process_single_update", new=AsyncMock()
+        ) as mock_process,
+        patch("asyncio.sleep", new=AsyncMock()) as mock_sleep,
+    ):
+        await listener.start_polling()
+
+    # Assert
+    mock_process.assert_awaited_once_with({"update_id": 1})
+    mock_sleep.assert_awaited_once_with(2.0)
+    assert listener._is_running is False
+
+
+def _make_inactive_trade() -> MagicMock:
+    """Erstellt einen Mock-Trade im Status 'Inactive' ohne Log-Einträge."""
+    trade = MagicMock()
+    trade.orderStatus.status = "Inactive"
+    trade.orderStatus.whyHeld = None
+    trade.log = []
+    return trade
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pre_market_side_effect, benign_result, expected_none",
+    [
+        # Pre-Market-Hold sofort im ersten Poll erkannt
+        ([True], False, True),
+        # Pre-Market-Hold erst nach Ablauf der Poll-Schleife erkannt
+        ([False] * 10 + [True], False, True),
+        # Nur harmlose 399/2109-Warnungen ohne echten Fehler
+        ([False] * 11, True, True),
+        # Kein Fehler im Log -> Fallback-Fehlermeldung aus Order-Status
+        ([False] * 11, False, False),
+    ],
+)
+async def test_poll_for_rejection_error_branches(
+    pre_market_side_effect: list[bool],
+    benign_result: bool,
+    expected_none: bool,
+) -> None:
+    """Prüft alle Ausstiegspfade von _poll_for_rejection_error."""
+    # Arrange
+    from unittest.mock import patch
+
+    from app.trading.worker import _poll_for_rejection_error
+
+    trade = _make_inactive_trade()
+    order_row = _make_sample_order_row(order_id=2700)
+
+    # Act
+    with (
+        patch(
+            "app.trading.worker.is_trade_pre_market_held",
+            side_effect=pre_market_side_effect,
+        ),
+        patch(
+            "app.trading.worker._is_only_benign_trade_warnings",
+            return_value=benign_result,
+        ),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        result = await _poll_for_rejection_error(trade, order_row, 2700)
+
+    # Assert
+    if expected_none:
+        assert result is None
+    else:
+        assert result == ("Order im Status 'Inactive' abgelehnt oder inaktiviert.", 0)
