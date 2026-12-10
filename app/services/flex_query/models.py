@@ -103,6 +103,10 @@ class FlexTradeRecord:
     order_reference: str = ""  # ibOrderID oder orderReference
     exchange: str = ""
     notes: str = ""  # z. B. 'L' (Liquidation)
+    ib_exec_id: str | None = None  # Exakte ibExecutionID (matcht executions.exec_id)
+    ib_order_id: str | None = (
+        None  # Exakte ibOrderID (matcht orders.perm_id / order_id)
+    )
 
 
 @dataclass(frozen=True)

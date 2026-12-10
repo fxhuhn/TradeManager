@@ -45,6 +45,18 @@ class HistoricalTradeContext:
 
 
 @dataclass(frozen=True)
+class ExistingExecutionFingerprint:
+    """Eindeutiger Ausführungs-Fingerabdruck zur ID-unabhängigen Deduplizierung."""
+
+    account_id: str
+    symbol: str
+    action: str
+    executed_date: str
+    quantity: Decimal
+    price: Decimal
+
+
+@dataclass(frozen=True)
 class FlexTradeReconciliationAction:
     """Ergebnis des Abgleichs eines FlexTradeRecords gegen historische Trade-Kontexte."""
 
@@ -57,21 +69,90 @@ class FlexTradeReconciliationAction:
     sec_type: str = "STK"
 
 
+def _extract_numeric_order_ids(trade: FlexTradeRecord) -> tuple[int, ...]:
+    """Extrahiert numerische IBKR-Order-/Perm-IDs aus einem FlexTradeRecord."""
+    candidate_ids: list[int] = []
+    for raw_ref in (trade.ib_order_id, trade.order_reference):
+        if raw_ref and raw_ref.strip().lstrip("-").isdigit():
+            parsed = int(raw_ref.strip())
+            if parsed not in candidate_ids:
+                candidate_ids.append(parsed)
+    return tuple(candidate_ids)
+
+
+def _find_owner_context_by_order_id(
+    trade: FlexTradeRecord,
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> HistoricalTradeContext | None:
+    """Sucht den exakten Eigentümer-Kontext über ibOrderID/perm_id/order_id."""
+    candidate_ids = _extract_numeric_order_ids(trade)
+    if not candidate_ids:
+        return None
+    for context in historical_trades:
+        if context.account_id != trade.account_id:
+            continue
+        if any(
+            cid in context.perm_ids or cid in context.order_ids for cid in candidate_ids
+        ):
+            return context
+    return None
+
+
+def _matches_existing_fingerprint(
+    trade: FlexTradeRecord,
+    target_date: str,
+    existing_exec_fingerprints: Sequence[ExistingExecutionFingerprint],
+    used_fp_indices: set[int],
+) -> bool:
+    """Prüft, ob ein identischer Fill bereits lokal verbucht ist (Fallback ohne Flex-IDs)."""
+    trade_action = trade.buy_sell.strip().upper()
+    trade_qty = Decimal(str(trade.quantity))
+    trade_price = Decimal(str(trade.price))
+    for idx, fp in enumerate(existing_exec_fingerprints):
+        if idx in used_fp_indices:
+            continue
+        if fp.account_id != trade.account_id:
+            continue
+        if fp.action.strip().upper() != trade_action:
+            continue
+        if fp.executed_date != target_date:
+            continue
+        if not symbols_match(trade.symbol, fp.symbol):
+            continue
+        if abs(trade_qty - fp.quantity) > Decimal("0.0001"):
+            continue
+        if abs(trade_price - fp.price) > Decimal("0.01"):
+            continue
+        used_fp_indices.add(idx)
+        return True
+    return False
+
+
 def match_flex_trades(
     trades: Sequence[FlexTradeRecord],
     historical_trades: Sequence[HistoricalTradeContext],
     existing_exec_ids: set[str],
     broker_positions: Mapping[str, Decimal] | None = None,
+    existing_exec_fingerprints: Sequence[ExistingExecutionFingerprint] = (),
 ) -> list[FlexTradeReconciliationAction]:
     """Gleicht FlexTradeRecords gegen lokale historische Trade-Kontexte ab (Functional Core).
 
-    Ermittelt für jeden Trade, ob er bereits lokal verbucht ist oder eine fehlende
-    Ausführung (z. B. unbemerkte Zwangsliquidierung oder manueller Exit) darstellt.
+    Ermittelt in 4 deterministischen Stufen für jeden Trade, ob er bereits lokal verbucht ist
+    oder eine fehlende Ausführung (z. B. Zwangsliquidierung oder manueller Exit) darstellt:
+    1. Exakte Execution-ID-Deduplizierung (ib_exec_id / trade_id)
+    2. Exakte Order-/PermID-Zuordnung (auch auf bereits abgerechnete Trades)
+    3. Execution-Fingerprint-Deduplizierung (Fallback bei fehlenden Flex-IDs)
+    4. Kontrattscharfe Heuristik + Broker-Holding-Guard + 1:1-Konsum-Invariante
     """
     actions: list[FlexTradeReconciliationAction] = []
+    consumed_trade_groups: set[str] = set()
+    used_fp_indices: set[int] = set()
+
     for trade in trades:
-        # 1. Ist die Ausführung bereits in executions vorhanden?
-        if trade.trade_id and trade.trade_id in existing_exec_ids:
+        # Stufe 1: Exakte Execution-ID-Deduplizierung (ibExecutionID oder tradeID)
+        if (trade.ib_exec_id and trade.ib_exec_id in existing_exec_ids) or (
+            trade.trade_id and trade.trade_id in existing_exec_ids
+        ):
             actions.append(
                 FlexTradeReconciliationAction(
                     trade=trade,
@@ -81,28 +162,59 @@ def match_flex_trades(
             )
             continue
 
-        # 2. Suche passenden Trade-Kontext nach Account und Symbol
         target_date = parse_ibkr_date(trade.date_time)
-        matched_context: HistoricalTradeContext | None = None
 
-        for context in historical_trades:
-            if context.account_id != trade.account_id:
-                continue
-            if not symbols_match(trade.symbol, context.symbol):
-                continue
-            # Invariante 2: Mengenkonsistenz
-            # Ein Teilausführung oder abweichende Stückzahl darf nicht blind einer Position anderer Größe zugeordnet werden.
-            if abs(Decimal(str(trade.quantity)) - context.quantity) > Decimal("0.0001"):
-                continue
+        # Stufe 2: Exakte Order-/PermID-Zuordnung (vor jeder Heuristik)
+        matched_context = _find_owner_context_by_order_id(trade, historical_trades)
+        if matched_context is not None and matched_context.is_settled:
+            actions.append(
+                FlexTradeReconciliationAction(
+                    trade=trade,
+                    action_type="ALREADY_RECONCILED",
+                    matched_trade_group_id=matched_context.trade_group_id,
+                    matched_parent_order_id=matched_context.parent_order_id,
+                    symbol=matched_context.symbol,
+                    strategy_name=matched_context.strategy_name,
+                    sec_type=matched_context.sec_type,
+                )
+            )
+            continue
 
-            # Liegt das Ausführungsdatum am oder nach dem Entry-Datum?
-            if target_date >= context.entry_date:
-                # Bevorzuge offene (nicht abgewickelte) Trades
-                if not context.is_settled:
-                    matched_context = context
-                    break
-                elif matched_context is None:
-                    matched_context = context
+        # Stufe 3: Execution-Fingerprint-Deduplizierung (Fallback bei fehlenden Flex-IDs)
+        if matched_context is None and _matches_existing_fingerprint(
+            trade, target_date, existing_exec_fingerprints, used_fp_indices
+        ):
+            actions.append(
+                FlexTradeReconciliationAction(
+                    trade=trade,
+                    action_type="ALREADY_RECONCILED",
+                    symbol=trade.symbol,
+                )
+            )
+            continue
+
+        # Stufe 4: Fallback-Heuristik nach Account, Symbol, Menge und Datum
+        if matched_context is None:
+            for context in historical_trades:
+                if context.account_id != trade.account_id:
+                    continue
+                if not symbols_match(trade.symbol, context.symbol):
+                    continue
+                # Invariante 2: Mengenkonsistenz
+                if abs(Decimal(str(trade.quantity)) - context.quantity) > Decimal(
+                    "0.0001"
+                ):
+                    continue
+                if target_date >= context.entry_date:
+                    # Bevorzuge offene (nicht abgewickelte, noch nicht konsumierte) Trades
+                    if (
+                        not context.is_settled
+                        and context.trade_group_id not in consumed_trade_groups
+                    ):
+                        matched_context = context
+                        break
+                    elif matched_context is None:
+                        matched_context = context
 
         if matched_context is None:
             actions.append(
@@ -114,7 +226,7 @@ def match_flex_trades(
             )
             continue
 
-        # 3. Handelt es sich um eine Schließung (EXIT) oder Einstieg (ENTRY)?
+        # Auswertung: Schließung (EXIT) oder Einstieg (ENTRY)
         if trade.buy_sell.upper() != matched_context.action.upper():
             if matched_context.is_settled:
                 actions.append(
@@ -137,12 +249,10 @@ def match_flex_trades(
                     )
                 )
             else:
-                # Invariante 1: Broker-Holding Guard
-                # Wenn im Broker-Depot noch Bestände für dieses Symbol liegen (broker_qty > 0),
-                # ist die Position am Broker nicht geschlossen! Ein Auto-Exit ist strikt untersagt.
+                # Invariante 1: Broker-Holding Guard (kontrattscharf, Long & Short)
                 norm_sym = normalize_symbol(trade.symbol)
-                if broker_positions is not None and broker_positions.get(
-                    norm_sym, Decimal("0.0")
+                if broker_positions is not None and abs(
+                    broker_positions.get(norm_sym, Decimal("0.0"))
                 ) > Decimal("0.0"):
                     actions.append(
                         FlexTradeReconciliationAction(
@@ -156,6 +266,7 @@ def match_flex_trades(
                         )
                     )
                 else:
+                    consumed_trade_groups.add(matched_context.trade_group_id)
                     actions.append(
                         FlexTradeReconciliationAction(
                             trade=trade,

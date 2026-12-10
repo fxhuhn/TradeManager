@@ -132,6 +132,16 @@ def get_contract_multiplier(symbol: str, sec_type: str = "STK") -> Decimal:
     return Decimal("1.0")
 
 
+def _is_concrete_future_contract(symbol: str) -> bool:
+    """Prüft, ob ein normalisiertes Symbol ein konkreter CME-Future-Kontrakt (z. B. 'MNQZ6') ist."""
+    for root in CME_FUTURE_ROOTS:
+        if symbol.startswith(root) and len(symbol) > len(root):
+            rem = symbol[len(root) :]
+            if any(char.isdigit() for char in rem):
+                return True
+    return False
+
+
 def symbols_match(
     symbol_a: str | None,
     symbol_b: str | None,
@@ -145,7 +155,8 @@ def symbols_match(
     3. Ein optionales local_symbol_a mit symbol_b übereinstimmt.
     4. Eines der Symbole ein bekanntes CME-Future-Root-Symbol (z. B. 'MNQ', 'MES') ist
        und das andere Symbol dieses Root-Symbol als Präfix gefolgt von Kontraktmonat/Jahr
-       (z. B. 'MNQZ6', 'MNQU6') aufweist.
+       (z. B. 'MNQZ6', 'MNQU6') aufweist — jedoch NIEMALS, wenn beide Seiten bereits
+       unterschiedliche konkrete Future-Kontrakte (z. B. 'MNQZ6' vs. 'MNQH7') benennen.
 
     Args:
         symbol_a: Erstes Symbol (z. B. aus TWS-Event).
@@ -168,6 +179,13 @@ def symbols_match(
         clean_local = normalize_symbol(local_symbol_a)
         if clean_local == clean_b:
             return True
+        if _is_concrete_future_contract(clean_local) and _is_concrete_future_contract(
+            clean_b
+        ):
+            return False
+
+    if _is_concrete_future_contract(clean_a) and _is_concrete_future_contract(clean_b):
+        return False
 
     # CME-Future-Root-zu-Kontrakt-Matching (z. B. 'MNQ' <-> 'MNQZ6' oder 'MES' <-> 'MESZ6')
     for root in CME_FUTURE_ROOTS:

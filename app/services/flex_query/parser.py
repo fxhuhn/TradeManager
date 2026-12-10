@@ -232,6 +232,9 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
         elif "STK" in sec_type:
             sec_type = "STK"
 
+        ib_exec_id = (node.attrib.get("ibExecutionID") or "").strip() or None
+        ib_order_id = (node.attrib.get("ibOrderID") or "").strip() or None
+
         order_ref = (
             node.attrib.get("orderReference") or node.attrib.get("ibOrderID") or ""
         ).strip()
@@ -263,6 +266,8 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
                 order_reference=order_ref,
                 exchange=node.attrib.get("exchange", "").strip(),
                 notes=notes,
+                ib_exec_id=ib_exec_id,
+                ib_order_id=ib_order_id,
             )
         )
 

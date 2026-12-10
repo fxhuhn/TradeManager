@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from app.core.db import transaction
 from app.services.flex_query.matcher import (
+    ExistingExecutionFingerprint,
     HistoricalTradeContext,
     match_flex_statement,
     match_flex_trades,
@@ -84,28 +85,41 @@ class FlexReconciliationService:
             SELECT
                 o.account_id,
                 o.trade_group_id,
-                o.symbol,
-                o.action,
-                COALESCE(MAX(o.quantity), 0) AS quantity,
-                MIN(DATE(COALESCE(e.executed_at, o.transmitted_at))) AS entry_date,
+                COALESCE(MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.symbol ELSE NULL END), MAX(o.symbol)) AS symbol,
+                COALESCE(MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.action ELSE NULL END), MAX(o.action)) AS action,
+                COALESCE(
+                    MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.quantity ELSE NULL END),
+                    MAX(o.quantity),
+                    0
+                ) AS quantity,
+                MIN(
+                    CASE
+                        WHEN o.bracket_role = 'ENTRY' THEN DATE(COALESCE(e.executed_at, o.transmitted_at))
+                        ELSE NULL
+                    END
+                ) AS entry_date_strict,
+                MIN(DATE(COALESCE(e.executed_at, o.transmitted_at))) AS entry_date_fallback,
                 MAX(DATE(ts.settled_at)) AS exit_date,
                 MIN(CASE WHEN o.bracket_role = 'ENTRY' THEN o.order_id ELSE NULL END) AS parent_order_id,
-                MAX(o.sec_type) AS sec_type,
+                COALESCE(MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.sec_type ELSE NULL END), MAX(o.sec_type)) AS sec_type,
                 MAX(o.strategy_name) AS strategy_name,
                 (ts.trade_group_id IS NOT NULL) AS is_settled,
                 GROUP_CONCAT(DISTINCT e.exec_id) AS exec_ids_str,
-                COALESCE(MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.status ELSE NULL END), 'Filled') AS entry_status
+                COALESCE(MAX(CASE WHEN o.bracket_role = 'ENTRY' THEN o.status ELSE NULL END), 'Filled') AS entry_status,
+                GROUP_CONCAT(DISTINCT o.order_id) AS order_ids_str,
+                GROUP_CONCAT(DISTINCT CASE WHEN o.perm_id IS NOT NULL AND o.perm_id != 0 THEN o.perm_id ELSE NULL END) AS perm_ids_str
             FROM orders o
             LEFT JOIN executions e ON o.order_id = e.order_id
             LEFT JOIN trades_settlement ts
                 ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
             WHERE (
                 (o.bracket_role = 'ENTRY' AND o.status IN ('Filled', 'Submitted', 'PreSubmitted'))
+                OR (o.bracket_role IN ('EXIT', 'SL', 'TP') AND o.status = 'Filled')
                 OR e.exec_id IS NOT NULL
                 OR ts.settled_at IS NOT NULL
             )
-            GROUP BY o.account_id, o.trade_group_id, o.symbol, o.action
-            HAVING entry_date IS NOT NULL
+            GROUP BY o.account_id, o.trade_group_id
+            HAVING COALESCE(entry_date_strict, entry_date_fallback) IS NOT NULL
         """
         historical_trades: list[HistoricalTradeContext] = []
         async with self._db.execute(query) as cursor:
@@ -115,17 +129,29 @@ class FlexReconciliationService:
                 symbol = str(row[2] or "")
                 action = str(row[3] or "BUY").upper()
                 quantity = Decimal(str(row[4] or "0"))
-                entry_date = str(row[5] or "")
-                exit_date = str(row[6]) if row[6] else None
-                parent_order_id = int(row[7]) if row[7] is not None else None
-                sec_type = str(row[8] or "STK")
-                strategy_name = str(row[9]) if row[9] else None
-                is_settled = bool(row[10])
-                raw_exec_ids = str(row[11] or "")
+                entry_date = str(row[5] or row[6] or "")
+                exit_date = str(row[7]) if row[7] else None
+                parent_order_id = int(row[8]) if row[8] is not None else None
+                sec_type = str(row[9] or "STK")
+                strategy_name = str(row[10]) if row[10] else None
+                is_settled = bool(row[11])
+                raw_exec_ids = str(row[12] or "")
                 exec_ids = tuple(
                     x.strip() for x in raw_exec_ids.split(",") if x.strip()
                 )
-                entry_status = str(row[12] or "Filled")
+                entry_status = str(row[13] or "Filled")
+                raw_order_ids = str(row[14] or "")
+                order_ids = tuple(
+                    int(x.strip())
+                    for x in raw_order_ids.split(",")
+                    if x.strip().lstrip("-").isdigit()
+                )
+                raw_perm_ids = str(row[15] or "")
+                perm_ids = tuple(
+                    int(x.strip())
+                    for x in raw_perm_ids.split(",")
+                    if x.strip().lstrip("-").isdigit()
+                )
 
                 if trade_group_id and symbol and entry_date:
                     historical_trades.append(
@@ -137,6 +163,8 @@ class FlexReconciliationService:
                             quantity=quantity,
                             entry_date=entry_date,
                             exit_date=exit_date,
+                            order_ids=order_ids,
+                            perm_ids=perm_ids,
                             exec_ids=exec_ids,
                             parent_order_id=parent_order_id,
                             sec_type=sec_type,
@@ -157,7 +185,7 @@ class FlexReconciliationService:
         if not trades:
             return 0, 0
 
-        # Invariante 1: Live Broker-Holding Guard
+        # Invariante 1: Live Broker-Holding Guard (kontrattscharf: localSymbol für FUT)
         # Frage aktuelle Broker-Bestände ab, um unberechtigte Auto-Exits auf aktiven Positionen zu blockieren.
         if (
             broker_positions is None
@@ -167,9 +195,20 @@ class FlexReconciliationService:
             try:
                 positions_map: dict[str, Decimal] = {}
                 for pos in self._ib.positions():
-                    raw_sym = getattr(pos.contract, "symbol", "")
-                    if raw_sym:
-                        norm_s = normalize_symbol(str(raw_sym))
+                    raw_sec_type = (
+                        str(getattr(pos.contract, "secType", "") or "").strip().upper()
+                    )
+                    raw_local_sym = str(
+                        getattr(pos.contract, "localSymbol", "") or ""
+                    ).strip()
+                    raw_sym = str(getattr(pos.contract, "symbol", "") or "").strip()
+                    effective_sym = (
+                        raw_local_sym
+                        if (raw_sec_type == "FUT" and raw_local_sym)
+                        else raw_sym
+                    )
+                    if effective_sym:
+                        norm_s = normalize_symbol(effective_sym)
                         qty = Decimal(str(pos.position))
                         positions_map[norm_s] = (
                             positions_map.get(norm_s, Decimal("0.0")) + qty
@@ -187,11 +226,35 @@ class FlexReconciliationService:
                 if row[0]:
                     existing_exec_ids.add(str(row[0]).strip())
 
+        existing_exec_fingerprints: list[ExistingExecutionFingerprint] = []
+        fp_query = """
+            SELECT o.account_id, o.symbol, o.action,
+                   DATE(COALESCE(e.executed_at, o.transmitted_at)),
+                   e.qty, e.price
+            FROM executions e
+            JOIN orders o ON e.order_id = o.order_id
+            WHERE e.price IS NOT NULL AND e.qty IS NOT NULL
+        """
+        async with self._db.execute(fp_query) as cursor:
+            async for row in cursor:
+                if row[0] and row[1] and row[2] and row[3]:
+                    existing_exec_fingerprints.append(
+                        ExistingExecutionFingerprint(
+                            account_id=str(row[0]).strip(),
+                            symbol=str(row[1]).strip(),
+                            action=str(row[2]).strip().upper(),
+                            executed_date=str(row[3]).strip(),
+                            quantity=Decimal(str(row[4])),
+                            price=Decimal(str(row[5])),
+                        )
+                    )
+
         actions = match_flex_trades(
             trades=trades,
             historical_trades=historical_trades,
             existing_exec_ids=existing_exec_ids,
             broker_positions=broker_positions,
+            existing_exec_fingerprints=existing_exec_fingerprints,
         )
 
         reconciled_trades_count = 0
@@ -226,28 +289,44 @@ class FlexReconciliationService:
             )
 
             async with transaction(self._db):
-                # 1. Offene Child-Orders (SL, TP, EXIT) stornieren
-                await self._db.execute(
-                    """
-                    UPDATE orders
-                    SET status = 'Cancelled'
-                    WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
-                      AND status IN ('Created', 'Submitted', 'PreSubmitted')
-                    """,
-                    (trade_group_id,),
+                # 1. Prüfen, ob eine AKTIVE EXIT-Order existiert (niemals historische Cancelled-Orders überschreiben!)
+                query_exit = (
+                    "SELECT order_id FROM orders "
+                    "WHERE trade_group_id = ? AND bracket_role = 'EXIT' "
+                    "AND status IN ('Created', 'Submitted', 'PreSubmitted') LIMIT 1"
                 )
-
-                # 2. Prüfen, ob bereits eine EXIT-Order existiert
-                query_exit = "SELECT order_id FROM orders WHERE trade_group_id = ? AND bracket_role = 'EXIT' LIMIT 1"
                 exit_order_id: int | None = None
                 async with self._db.execute(query_exit, (trade_group_id,)) as cursor:
                     exit_row = await cursor.fetchone()
                     if exit_row:
                         exit_order_id = int(exit_row[0])
-                        await self._db.execute(
-                            "UPDATE orders SET status = 'Filled' WHERE order_id = ?",
-                            (exit_order_id,),
-                        )
+
+                # 2. Übrige offene Child-Orders (SL, TP, EXIT) stornieren
+                if exit_order_id is not None:
+                    await self._db.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'Cancelled'
+                        WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
+                          AND status IN ('Created', 'Submitted', 'PreSubmitted')
+                          AND order_id != ?
+                        """,
+                        (trade_group_id, exit_order_id),
+                    )
+                    await self._db.execute(
+                        "UPDATE orders SET status = 'Filled' WHERE order_id = ?",
+                        (exit_order_id,),
+                    )
+                else:
+                    await self._db.execute(
+                        """
+                        UPDATE orders
+                        SET status = 'Cancelled'
+                        WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
+                          AND status IN ('Created', 'Submitted', 'PreSubmitted')
+                        """,
+                        (trade_group_id,),
+                    )
 
                 # Falls keine EXIT-Order existiert, synthetische EXIT-Order anlegen
                 if exit_order_id is None:

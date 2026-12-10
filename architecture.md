@@ -363,6 +363,7 @@ This section provides a detailed reference of all public classes and functions i
 
 ### 4.24 Module: `app.services.flex_query.matcher`
 - `HistoricalTradeContext` (Class): Context container of historical trades for matching.
+- `ExistingExecutionFingerprint` (Class): Immutable execution fingerprint for ID-independent deduplication of broker fills.
 - `FlexTradeReconciliationAction` (Class): Encapsulates reconciliation evaluation for an individual Flex trade record.
 - `match_flex_statement` (Function): Pure matcher mapping statement records to CashLedgerRow instances.
 - `match_flex_trades` (Function): Pure matcher evaluating Flex trade records against local trade contexts and executions.

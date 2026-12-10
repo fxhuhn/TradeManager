@@ -1346,6 +1346,36 @@ async def _place_single_child_order(
         trade_group_id=child.trade_group_id,
     )
 
+    if (child.sec_type == "FUT" or entry_order.sec_type == "FUT") and normalize_symbol(
+        child.symbol
+    ) != normalize_symbol(entry_order.symbol):
+        logger.critical(
+            "Future contract mismatch between child order and parent ENTRY. Blocking transmission fail-closed.",
+            trade_group_id=child.trade_group_id,
+            child_order_id=child.order_id,
+            child_symbol=child.symbol,
+            entry_order_id=entry_order.order_id,
+            entry_symbol=entry_order.symbol,
+            bracket_role=child.bracket_role,
+        )
+        async with transaction(db):
+            await db.execute(
+                "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+                (child.order_id,),
+            )
+        await notifier.send_order_failed(
+            order_id=child.order_id,
+            tws_code=0,
+            reason=(
+                f"Future-Kontrakt-Mismatch blockiert (Fail-Closed): Child-Order {child.symbol} "
+                f"weicht vom Parent-ENTRY {entry_order.symbol} ab."
+            ),
+            symbol=child.symbol,
+            bracket_role=child.bracket_role,
+            is_fatal=True,
+        )
+        return False, dataclasses.replace(child, status="Error")
+
     if is_broker_connected is not None and not is_broker_connected():
         await _wait_for_broker_connection(
             interactive_brokers=interactive_brokers,

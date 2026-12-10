@@ -542,13 +542,69 @@ async def _process_and_upsert_group(
                 return False
     # ----------------------------------------
 
+    account_id = entry_leg.account_id if entry_leg else first_leg.account_id
+    account_id = resolve_account_id(interactive_brokers, account_id)
+
+    # --- INSTRUMENT- & KONTRAKT-PINNING AUF BESTEHENDEN AKTIVEN/AUSGEFÜHRTEN ENTRY ---
+    # Verhindert, dass EXIT/SL/TP-Orders bei einem Future-Rollover oder Strategie-Wechsel
+    # auf einen anderen Kontrakt (z. B. MNQH7 statt MNQZ6) oder ein anderes Instrument aufgelöst werden.
+    existing_active_entry: aiosqlite.Row | None = None
+    async with db.execute(
+        "SELECT symbol, sec_type, exchange, quantity, status FROM orders "
+        "WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY' LIMIT 1",
+        (account_id, trade_group_id),
+    ) as cursor:
+        existing_row = await cursor.fetchone()
+        if existing_row and existing_row["status"] in (
+            "Submitted",
+            "PreSubmitted",
+            "Filled",
+        ):
+            existing_active_entry = existing_row
+
     # --- UNIVERSELLE TRANSFORMATION IN CME-FUTURES (z. B. QQQ -> MNQ, SPY -> MES) ---
     is_future_strategy = config.futures.is_strategy_enabled(strategy)
     source_symbol = first_leg.symbol.strip().upper()
     target_future_symbol = config.futures.asset_mapping.get(source_symbol)
     is_future_transformed = bool(is_future_strategy and target_future_symbol)
+    future_symbol = ""
 
-    if is_future_transformed and target_future_symbol is not None:
+    if existing_active_entry is not None:
+        pinned_symbol = str(existing_active_entry["symbol"])
+        pinned_sec_type = str(existing_active_entry["sec_type"])
+        pinned_exchange = str(existing_active_entry["exchange"])
+        pinned_quantity = int(existing_active_entry["quantity"])
+        is_future_transformed = pinned_sec_type == "FUT"
+        future_symbol = pinned_symbol
+
+        logger.info(
+            "Pinning trade group legs to existing active/filled ENTRY contract",
+            trade_group_id=trade_group_id,
+            pinned_symbol=pinned_symbol,
+            pinned_sec_type=pinned_sec_type,
+            pinned_exchange=pinned_exchange,
+            pinned_quantity=pinned_quantity,
+            entry_status=existing_active_entry["status"],
+        )
+
+        raw_legs = [
+            dataclasses.replace(
+                leg,
+                symbol=pinned_symbol,
+                sec_type=pinned_sec_type,
+                exchange=pinned_exchange,
+                quantity=pinned_quantity if entry_leg is not None else leg.quantity,
+                tif=(
+                    "DAY"
+                    if is_future_transformed and leg.tif and leg.tif.upper() == "OPG"
+                    else leg.tif
+                ),
+            )
+            for leg in raw_legs
+        ]
+        entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
+        first_leg = raw_legs[0]
+    elif is_future_transformed and target_future_symbol is not None:
         try:
             active_contract = await resolve_active_future_contract(
                 interactive_brokers,
@@ -616,11 +672,12 @@ async def _process_and_upsert_group(
             title="STRATEGIE-TRANSFORMATION",
         )
 
-    account_id = entry_leg.account_id if entry_leg else first_leg.account_id
-    account_id = resolve_account_id(interactive_brokers, account_id)
+    if existing_active_entry is not None and entry_leg is not None:
+        target_quantity = int(existing_active_entry["quantity"])
+    else:
+        target_quantity = 1 if is_future_transformed else first_leg.quantity
 
-    target_quantity = 1 if is_future_transformed else first_leg.quantity
-    if entry_leg and is_future_transformed:
+    if entry_leg and existing_active_entry is None and is_future_transformed:
         if config.futures.bafin_cash_protection and batch_cash_budget is not None:
             required_margin = config.futures.get_margin_requirement(future_symbol)
             if batch_cash_budget.available_futures_cash < required_margin:
@@ -651,7 +708,7 @@ async def _process_and_upsert_group(
                 remaining_cash=float(batch_cash_budget.available_futures_cash),
             )
 
-    if entry_leg and not is_future_transformed:
+    if entry_leg and existing_active_entry is None and not is_future_transformed:
         balance_metrics = await fetch_account_balance_metrics(
             interactive_brokers, account_id
         )
