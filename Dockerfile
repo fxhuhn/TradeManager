@@ -18,6 +18,9 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel \
 # ── Stage 2: Runtime ──
 FROM python:3.13-slim-bookworm
 
+# Täglicher Cache-Bust für frische Debian-Sicherheitsupdates (verhindert veraltete GHA-Layer)
+ARG APT_CACHE_BUST=1
+
 # Sicherheits-Upgrades + tzdata, verwundbare System-Pakete entfernen
 RUN apt-get update && apt-get dist-upgrade -y \
     && apt-get install -y --no-install-recommends tzdata \

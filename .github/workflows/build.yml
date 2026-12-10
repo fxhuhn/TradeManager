@@ -39,6 +39,7 @@ jobs:
         run: |
           echo "REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
           echo "IMAGE_TAG=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]'):test" >> $GITHUB_ENV
+          echo "APT_CACHE_BUST=$(date -u +%Y-%m-%d)" >> $GITHUB_ENV
 
       - name: Extract metadata
         id: meta
@@ -59,6 +60,8 @@ jobs:
           load: true
           tags: ${{ env.IMAGE_TAG }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APT_CACHE_BUST=${{ env.APT_CACHE_BUST }}
           pull: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -113,6 +116,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APT_CACHE_BUST=${{ env.APT_CACHE_BUST }}
           cache-from: type=gha
 
 
