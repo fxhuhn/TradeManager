@@ -603,19 +603,25 @@ def extract_transmitted_price(ib_order: Order) -> Decimal | None:
 def should_apply_loc_gtd(child: OrderRow, sibling_orders: Sequence[OrderRow]) -> bool:
     """Prüft, ob eine untergeordnete Order mit TIF=GTD versehen werden muss.
 
-    Verhindert das Overfill-Risiko bei OCA-Gruppen mit ocaType=3:
+    Verhindert das Overfill-Risiko bei OCA-Gruppen mit ocaType=3 für Aktien/ETFs (STK):
     Falls eine Limit-Exit-Order ('TP' oder 'EXIT') eine Schwester-Order mit
     Typ 'LOC' oder 'MOC' hat, muss die Limit-Order vor dem regulatorischen
     Cut-Off der Börse (15:50 US/Eastern) automatisch verfallen.
+
+    Für CME-Futures ('FUT') wird GTD explizit NICHT angewendet, da Futures über
+    MKT-Orders mit goodAfterTime/TimeCondition in 'US/Central' gesteuert werden
+    und ein GTD-Override in 'US/Eastern' zu IBKR Error 343 führt.
 
     Args:
         child: Die zu prüfende untergeordnete Order.
         sibling_orders: Alle untergeordneten Geschwister-Orders der Trade-Gruppe.
 
     Returns:
-        True, falls child eine LMT-Exit-Order ist und mindestens eine Geschwister-Order
+        True, falls child eine STK LMT-Exit-Order ist und mindestens eine Geschwister-Order
         vom Typ LOC oder MOC existiert, sonst False.
     """
+    if child.sec_type.upper() == "FUT":
+        return False
     if child.bracket_role not in ("TP", "EXIT"):
         return False
     if child.order_type.upper() != "LMT":

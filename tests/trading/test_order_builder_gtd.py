@@ -48,6 +48,8 @@ def _create_test_order(
     target_price: Decimal | None = Decimal("150.0"),
     quantity: int = 10,
     tif: str = "GTC",
+    sec_type: str = "STK",
+    exchange: str = "SMART",
 ) -> OrderRow:
     """Helper creating typed immutable OrderRow instances for testing."""
     return OrderRow(
@@ -58,8 +60,8 @@ def _create_test_order(
         account_id="U1234567",
         bracket_role=bracket_role,
         symbol=symbol,
-        sec_type="STK",
-        exchange="SMART",
+        sec_type=sec_type,
+        exchange=exchange,
         action="SELL" if bracket_role != "ENTRY" else "BUY",
         quantity=quantity,
         order_type=order_type,
@@ -182,6 +184,39 @@ def test_should_apply_loc_gtd_returns_false_when_sibling_is_self() -> None:
 
     # Act
     result = should_apply_loc_gtd(loc_child, sibling_orders)
+
+    # Assert
+    assert result is False
+
+
+def test_should_apply_loc_gtd_returns_false_for_cme_futures() -> None:
+    """Verifies that CME futures NEVER receive US/Eastern GTD overrides (prevents IBKR Error 343)."""
+    # Arrange
+    fut_lmt = _create_test_order(
+        order_id=2692,
+        bracket_role="EXIT",
+        order_type="LMT",
+        symbol="MNQZ6",
+        target_price=Decimal("659.67"),
+        quantity=1,
+        tif="DAY",
+        sec_type="FUT",
+        exchange="CME",
+    )
+    fut_moc = _create_test_order(
+        order_id=2691,
+        bracket_role="EXIT",
+        order_type="MOC",
+        symbol="MNQZ6",
+        target_price=None,
+        quantity=1,
+        tif="DAY",
+        sec_type="FUT",
+        exchange="CME",
+    )
+
+    # Act
+    result = should_apply_loc_gtd(fut_lmt, [fut_lmt, fut_moc])
 
     # Assert
     assert result is False
