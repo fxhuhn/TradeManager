@@ -338,7 +338,8 @@ def test_build_order_unmapped_future_without_etf_conditions() -> None:
         strategy_name="CustomStrategy",
         status="Created",
     )
-    ib_order = build_order(entry_row)
+    morning_time = datetime(2026, 9, 21, 10, 0, 0, tzinfo=CME_TIMEZONE)
+    ib_order = build_order(entry_row, now=morning_time)
 
     assert ib_order.action == "BUY"
     assert ib_order.orderType == "MKT"
@@ -591,3 +592,40 @@ def test_get_contract_multiplier() -> None:
 
     # Fallback für unbekannte Futures
     assert get_contract_multiplier("UNKNOWN", "FUT") == Decimal("1.0")
+
+
+def test_build_order_future_moc_uses_good_after_time_without_time_condition() -> None:
+    """Prüft, dass FUT MOC als reine MKT-Order mit goodAfterTime=14:59 und OHNE TimeCondition gebaut wird."""
+    moc_row = OrderRow(
+        order_id=2691,
+        perm_id=None,
+        parent_id=2636,
+        trade_group_id="1951_TwoPercent_QQQ",
+        account_id="U19605236",
+        bracket_role="EXIT",
+        symbol="MNQZ6",
+        sec_type="FUT",
+        exchange="CME",
+        action="SELL",
+        quantity=1,
+        order_type="MOC",
+        target_price=None,
+        tif="DAY",
+        strategy_name="TwoPercent",
+        status="Created",
+    )
+
+    # Vor 14:59 US/Central: goodAfterTime gesetzt, aber KEINE TimeCondition (verhindert PreSubmitted-Hänger bei IBKR)
+    morning_time = datetime(2026, 12, 11, 7, 0, 0, tzinfo=CME_TIMEZONE)
+    ib_order = build_order(moc_row, now=morning_time)
+    assert ib_order.orderType == "MKT"
+    assert ib_order.tif == "DAY"
+    assert ib_order.goodAfterTime == "20261211 14:59:00 US/Central"
+    assert ib_order.conditions == []
+
+    # Nach 14:59 US/Central: sofortige MKT-Ausführung ohne goodAfterTime und ohne Conditions
+    late_time = datetime(2026, 12, 11, 14, 59, 30, tzinfo=CME_TIMEZONE)
+    ib_order_late = build_order(moc_row, now=late_time)
+    assert ib_order_late.orderType == "MKT"
+    assert ib_order_late.goodAfterTime == ""
+    assert ib_order_late.conditions == []

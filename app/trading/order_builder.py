@@ -385,7 +385,18 @@ def _build_future_time_window(
         microsecond=0,
     )
 
-    if raw_order_type in ("LOC", "MOC"):
+    if raw_order_type == "MOC":
+        loc_activation = current_time.replace(
+            hour=_CME_LOC_ACTIVATION_HOUR,
+            minute=_CME_LOC_ACTIVATION_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        if current_time < loc_activation:
+            good_after_time = f"{today_string} 14:59:00 US/Central"
+        # Bewusst KEINE TimeCondition(isMore=False) bei MOC: ohne PriceCondition
+        # hängt eine isolierte TimeCondition(<= 15:00) bei IBKR dauerhaft in PreSubmitted.
+    elif raw_order_type == "LOC":
         loc_activation = current_time.replace(
             hour=_CME_LOC_ACTIVATION_HOUR,
             minute=_CME_LOC_ACTIVATION_MINUTE,
