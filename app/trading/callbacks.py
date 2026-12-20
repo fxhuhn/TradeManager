@@ -186,6 +186,21 @@ def handle_unassigned_execution(
     return details
 
 
+def is_disconnect_inactive_status(
+    tws_status: str,
+    cancel_reason: str,
+    is_broker_connected: bool,
+) -> bool:
+    """Prüft seiteneffektfrei, ob ein Inactive-Status lediglich Folge eines Disconnects ist.
+
+    Verhindert, dass offene Orders während eines Broker-WAN-Ausfalls (Error 1100) oder
+    eines lokalen Socket-Resets fälschlich auf den terminalen Status 'Cancelled' gesetzt werden.
+    """
+    if tws_status != "Inactive":
+        return False
+    return "disconnected" in cancel_reason.lower() or not is_broker_connected
+
+
 def is_loc_anomaly_check_warranted(
     order_type: str | None,
     target_price: Decimal | None,
@@ -255,6 +270,7 @@ class TwsCallbacksManager:
         self.update_account_metrics_callback = update_account_metrics_callback
         self._order_locks: dict[int, asyncio.Lock] = {}
         self._broker_connected: bool = True
+        self._broker_disconnected_since: datetime | None = None
         self._broker_connected_event: asyncio.Event = asyncio.Event()
         self._broker_connected_event.set()
         self._notified_cancelled_order_ids: set[int] = set()
@@ -276,6 +292,7 @@ class TwsCallbacksManager:
     def on_connected(self) -> None:
         """Setzt den Broker-Verbindungsstatus bei erfolgreichem Socket-Aufbau auf aktiv."""
         self._broker_connected = True
+        self._broker_disconnected_since = None
         self._broker_connected_event.set()
         self._read_only_alerted = False
         logger.info(
@@ -286,6 +303,11 @@ class TwsCallbacksManager:
     def is_broker_connected(self) -> bool:
         """Gibt an, ob die WAN-Verbindung zum Broker-Server aktiv ist."""
         return self._broker_connected
+
+    @property
+    def broker_disconnected_since(self) -> datetime | None:
+        """Gibt den UTC-Zeitstempel des Beginns eines laufenden WAN-Ausfalls zurück."""
+        return self._broker_disconnected_since
 
     @property
     def broker_connected_event(self) -> asyncio.Event:
@@ -525,6 +547,21 @@ class TwsCallbacksManager:
             status = trade.orderStatus.status
             permanent_id = trade.orderStatus.permId
 
+            cancel_reason = self._extract_cancellation_reason(trade)
+            if is_disconnect_inactive_status(
+                tws_status=status,
+                cancel_reason=cancel_reason,
+                is_broker_connected=self._broker_connected,
+            ):
+                logger.warning(
+                    "Ignoring Inactive orderStatusEvent caused by broker/socket disconnect",
+                    order_id=order_id,
+                    tws_status=status,
+                    reason=cancel_reason,
+                    is_broker_connected=self._broker_connected,
+                )
+                return
+
             is_pre_market = (
                 order_id in self._orders_with_warning_399
                 or is_trade_pre_market_held(trade)
@@ -548,7 +585,6 @@ class TwsCallbacksManager:
                 getattr(trade.contract, "localSymbol", None) if trade.contract else None
             )
             event_sec_type = trade.contract.secType if trade.contract else None
-            cancel_reason = self._extract_cancellation_reason(trade)
 
             if cancel_reason:
                 asyncio.create_task(
@@ -1397,11 +1433,14 @@ class TwsCallbacksManager:
             broker_state_changed: bool | None = None
             if request_id == -1 and error_code in (1100, 2110):
                 broker_state_changed = self._broker_connected
+                if self._broker_disconnected_since is None:
+                    self._broker_disconnected_since = datetime.now(datetime_module.UTC)
                 self._broker_connected = False
                 self._broker_connected_event.clear()
             elif error_class == ErrorClass.RECONNECT:
                 broker_state_changed = not self._broker_connected
                 self._broker_connected = True
+                self._broker_disconnected_since = None
                 self._broker_connected_event.set()
 
             asyncio.create_task(
@@ -1449,6 +1488,8 @@ class TwsCallbacksManager:
                 else self._broker_connected
             )
             self._broker_connected = False
+            if self._broker_disconnected_since is None:
+                self._broker_disconnected_since = datetime.now(datetime_module.UTC)
             self._broker_connected_event.clear()
             if should_notify:
                 await self.notifier.send_broker_connection_status(
@@ -1466,6 +1507,7 @@ class TwsCallbacksManager:
                 else (not self._broker_connected)
             )
             self._broker_connected = True
+            self._broker_disconnected_since = None
             self._broker_connected_event.set()
             if should_notify:
                 await self.notifier.send_broker_connection_status(

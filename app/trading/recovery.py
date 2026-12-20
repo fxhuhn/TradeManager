@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -32,6 +33,15 @@ from app.trading.order_builder import (
 )
 
 logger = structlog.get_logger()
+
+
+@dataclass(frozen=True)
+class ExternalExitResolution:
+    """Ergebnis der TWS-Ausführungspreis-Auflösung für eine extern geschlossene Position."""
+
+    price: Decimal | None
+    commission: Decimal
+    has_verified_fill: bool
 
 
 def should_requeue_unconfirmed_order(
@@ -106,6 +116,9 @@ async def run_recovery(
     await fetch_completed_orders(
         interactive_brokers_session, config.tws.completed_orders_timeout_s
     )
+    await fetch_executions(
+        interactive_brokers_session, config.tws.completed_orders_timeout_s
+    )
 
     tws_active_orders = {
         trade.order.orderId: trade
@@ -147,6 +160,7 @@ async def run_recovery(
         interactive_brokers_session=interactive_brokers_session,
         notifier=notifier,
         trigger_settlement_callback=trigger_settlement_callback,
+        tws_completed_orders=tws_completed_orders,
     )
 
     logger.debug("Recovery phase completed")
@@ -179,6 +193,23 @@ async def fetch_completed_orders(
         )
     except TimeoutError:
         logger.warning("Timeout retrieving completed orders from TWS")
+
+
+async def fetch_executions(interactive_brokers: IB, timeout_seconds: float) -> None:
+    """Ruft verfügbare Ausführungen (Executions) asynchron von TWS ab."""
+    req_executions = getattr(interactive_brokers, "reqExecutionsAsync", None)
+    if not callable(req_executions):
+        return
+    try:
+        result = req_executions()
+        if inspect.isawaitable(result):
+            await asyncio.wait_for(result, timeout=timeout_seconds)
+    except TimeoutError:
+        logger.warning("Timeout retrieving executions from TWS")
+    except Exception as execution_error:
+        logger.warning(
+            "Error retrieving executions from TWS", error=str(execution_error)
+        )
 
 
 async def _load_local_pending_orders(
@@ -730,6 +761,7 @@ async def reconcile_broker_positions(
     trigger_settlement_callback: (
         Callable[[str, str], Coroutine[Any, Any, None]] | None
     ) = None,
+    tws_completed_orders: dict[int, Trade] | None = None,
 ) -> None:
     """
     Gleicht Live-Positionen vom IBKR Broker mit der lokalen SQLite-Datenbank in beide Richtungen ab.
@@ -737,43 +769,14 @@ async def reconcile_broker_positions(
     1. delta_qty > 0 (Broker > DB): Unassigned-Positionen werden als synthetische Entry-Orders erfasst.
     2. delta_qty < 0 (DB > Broker): Bei extern geschlossenen Positionen (z. B. manuell im Broker)
        werden verwaiste Child-Orders (SL, TP, EXIT) sofort storniert (Short-Schutz), eine
-       synthetische Exit-Order zur Abrechnung verbucht und ein Benachrichtigungs-Alarm versendet.
+       synthetische Exit-Order verbucht und bei verifiziertem TWS-Fill abgerechnet (sonst Pending-Flex).
     """
     raw_positions = interactive_brokers_session.positions()
     positions = list(raw_positions) if hasattr(raw_positions, "__iter__") else []
     if not positions:
         return
 
-    # Netto-Ausführungen offener Trades in der DB berechnen (SUM(BUY) - SUM(SELL))
-    # Isoliert auf Trade-Gruppen-Ebene: Verwaiste Executions von Trade-Gruppen mit storniertem Entry werden ignoriert.
-    db_positions: dict[str, Decimal] = {}
-    query = """
-        SELECT
-            o.symbol,
-            o.action,
-            e.qty,
-            EXISTS (
-                SELECT 1 FROM orders o_entry
-                WHERE o_entry.trade_group_id = o.trade_group_id
-                  AND o_entry.bracket_role = 'ENTRY'
-                  AND o_entry.status = 'Cancelled'
-            ) AS is_entry_cancelled
-        FROM executions e
-        JOIN orders o ON e.order_id = o.order_id
-        LEFT JOIN trades_settlement ts ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
-        WHERE ts.trade_group_id IS NULL
-    """
-    async with database_connection.execute(query) as cursor:
-        async for row in cursor:
-            if row[3] == 1:
-                continue
-            symbol = normalize_symbol(str(row[0]))
-            action = str(row[1]).strip().upper()
-            execution_qty = (
-                Decimal(str(row[2])) if row[2] is not None else Decimal("0.0")
-            )
-            signed_qty = execution_qty if action == "BUY" else -execution_qty
-            db_positions[symbol] = db_positions.get(symbol, Decimal("0.0")) + signed_qty
+    db_positions = await _load_open_db_positions(database_connection)
 
     broker_positions_map: dict[str, tuple[Decimal, Any]] = {}
     for pos in positions:
@@ -939,188 +942,366 @@ async def reconcile_broker_positions(
         broker_qty = broker_entry[0] if broker_entry else Decimal("0.0")
         deficit_qty = db_net_qty - broker_qty
 
-        if deficit_qty > Decimal("0.0"):
-            logger.warning(
-                "Broker position deficit detected (position closed externally). Recovering to DB.",
+        if deficit_qty <= Decimal("0.0"):
+            continue
+
+        try:
+            await _recover_broker_position_deficit(
+                database_connection=database_connection,
+                interactive_brokers_session=interactive_brokers_session,
+                notifier=notifier,
+                trigger_settlement_callback=trigger_settlement_callback,
+                db_symbol=db_symbol,
+                db_net_qty=db_net_qty,
+                broker_qty=broker_qty,
+                deficit_qty=deficit_qty,
+                tws_completed_orders=tws_completed_orders,
+            )
+        except Exception as deficit_error:
+            logger.exception(
+                "Error recovering broker position deficit for symbol; continuing with remaining symbols",
                 symbol=db_symbol,
-                db_net_qty=float(db_net_qty),
-                broker_qty=float(broker_qty),
                 deficit_qty=float(deficit_qty),
+                error=str(deficit_error),
             )
 
-            # 1. Alle offenen Child-Orders (SL, TP, EXIT) für dieses Symbol stornieren (Short-Schutz)
-            query_active = """
-                SELECT order_id, perm_id, trade_group_id, account_id, bracket_role, status
-                FROM orders
-                WHERE symbol = ? AND status IN ('Submitted', 'PreSubmitted', 'Created')
-            """
-            cancelled_child_count = 0
-            async with database_connection.execute(
-                query_active, (db_symbol,)
-            ) as cursor:
-                active_orders = await cursor.fetchall()
 
-            for order_row in active_orders:
-                o_id = order_row["order_id"]
-                role = order_row["bracket_role"]
-                t_group = order_row["trade_group_id"]
-                o_status = order_row["status"]
+async def _load_open_db_positions(
+    database_connection: aiosqlite.Connection,
+) -> dict[str, Decimal]:
+    """Berechnet offene Netto-Positionen je Symbol inkl. Pending-Flex-Exit-Orders."""
+    db_positions: dict[str, Decimal] = {}
+    executions_query = """
+        SELECT
+            o.symbol,
+            o.action,
+            e.qty,
+            EXISTS (
+                SELECT 1 FROM orders o_entry
+                WHERE o_entry.trade_group_id = o.trade_group_id
+                  AND o_entry.bracket_role = 'ENTRY'
+                  AND o_entry.status = 'Cancelled'
+            ) AS is_entry_cancelled
+        FROM executions e
+        JOIN orders o ON e.order_id = o.order_id
+        LEFT JOIN trades_settlement ts
+            ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
+        WHERE ts.trade_group_id IS NULL
+    """
+    async with database_connection.execute(executions_query) as cursor:
+        async for row in cursor:
+            if row[3] == 1:
+                continue
+            symbol = normalize_symbol(str(row[0]))
+            action = str(row[1]).strip().upper()
+            execution_qty = (
+                Decimal(str(row[2])) if row[2] is not None else Decimal("0.0")
+            )
+            signed_qty = execution_qty if action == "BUY" else -execution_qty
+            db_positions[symbol] = db_positions.get(symbol, Decimal("0.0")) + signed_qty
 
-                if role in ("SL", "TP", "EXIT"):
-                    if o_id > 0 and o_status in ("Submitted", "PreSubmitted"):
-                        try:
-                            ib_order = Order(orderId=o_id)
-                            cancel_result = interactive_brokers_session.cancelOrder(
-                                ib_order
-                            )
-                            if inspect.isawaitable(cancel_result):
-                                await cancel_result
-                            logger.info(
-                                "Cancelled orphaned child order at TWS",
-                                order_id=o_id,
-                                symbol=db_symbol,
-                                trade_group_id=t_group,
-                            )
-                        except Exception as cancel_err:
-                            logger.warning(
-                                "Error cancelling orphaned child order at TWS",
-                                order_id=o_id,
-                                error=str(cancel_err),
-                            )
+    # Pending-Flex-Exits (Filled EXIT-Orders ohne executions-Zeile) ebenfalls signiert anrechnen
+    pending_flex_query = """
+        SELECT
+            o.symbol,
+            o.action,
+            o.quantity,
+            EXISTS (
+                SELECT 1 FROM orders o_entry
+                WHERE o_entry.trade_group_id = o.trade_group_id
+                  AND o_entry.bracket_role = 'ENTRY'
+                  AND o_entry.status = 'Cancelled'
+            ) AS is_entry_cancelled
+        FROM orders o
+        LEFT JOIN trades_settlement ts
+            ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
+        WHERE ts.trade_group_id IS NULL
+          AND o.bracket_role = 'EXIT'
+          AND o.status = 'Filled'
+          AND o.target_price IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM executions e WHERE e.order_id = o.order_id
+          )
+    """
+    async with database_connection.execute(pending_flex_query) as cursor:
+        async for row in cursor:
+            if row[3] == 1:
+                continue
+            symbol = normalize_symbol(str(row[0]))
+            action = str(row[1]).strip().upper()
+            pending_qty = Decimal(str(row[2])) if row[2] is not None else Decimal("0.0")
+            signed_qty = pending_qty if action == "BUY" else -pending_qty
+            db_positions[symbol] = db_positions.get(symbol, Decimal("0.0")) + signed_qty
 
-                    async with transaction(database_connection):
-                        await database_connection.execute(
-                            "UPDATE orders SET status = 'Cancelled' WHERE order_id = ?",
-                            (o_id,),
-                        )
-                    cancelled_child_count += 1
+    return db_positions
 
-            # 2. Nicht-abgewickelte ENTRY-Orders für dieses Symbol ermitteln
-            query_entries = """
-                SELECT o.order_id, o.trade_group_id, o.account_id, o.quantity, o.strategy_name, o.sec_type, o.exchange, o.action,
-                       COALESCE((SELECT e.price FROM executions e WHERE e.order_id = o.order_id LIMIT 1), o.target_price) as entry_price
-                FROM orders o
-                LEFT JOIN trades_settlement ts ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
-                WHERE o.symbol = ? AND o.bracket_role = 'ENTRY' AND o.status = 'Filled' AND ts.trade_group_id IS NULL
-                ORDER BY o.order_id ASC
-            """
-            remaining_deficit = deficit_qty
-            async with database_connection.execute(
-                query_entries, (db_symbol,)
-            ) as cursor:
-                unsettled_entries = await cursor.fetchall()
 
-            for entry_match in unsettled_entries:
-                if remaining_deficit <= Decimal("0.0"):
-                    break
+async def _cancel_orphaned_child_orders(
+    database_connection: aiosqlite.Connection,
+    interactive_brokers_session: IB,
+    db_symbol: str,
+) -> int:
+    """Storniert alle offenen Child-Orders (SL, TP, EXIT) für ein Symbol bei TWS und in SQLite."""
+    query_active = """
+        SELECT order_id, perm_id, trade_group_id, account_id, bracket_role, status
+        FROM orders
+        WHERE symbol = ? AND status IN ('Submitted', 'PreSubmitted', 'Created')
+    """
+    cancelled_child_count = 0
+    async with database_connection.execute(query_active, (db_symbol,)) as cursor:
+        active_orders = await cursor.fetchall()
 
-                e_group = entry_match["trade_group_id"]
-                e_account = entry_match["account_id"]
-                e_qty = Decimal(str(entry_match["quantity"]))
-                e_sec_type = entry_match["sec_type"]
-                e_exchange = entry_match["exchange"]
-                e_action = entry_match["action"]
-                raw_e_price = entry_match["entry_price"]
-                fallback_entry_price = (
-                    Decimal(str(raw_e_price))
-                    if raw_e_price is not None
-                    else Decimal("0.0")
-                )
-                strategy_name = entry_match["strategy_name"]
+    for order_row in active_orders:
+        order_id = order_row["order_id"]
+        role = order_row["bracket_role"]
+        trade_group_id = order_row["trade_group_id"]
+        order_status = order_row["status"]
 
-                close_qty = min(remaining_deficit, e_qty)
-                remaining_deficit -= close_qty
+        if role not in ("SL", "TP", "EXIT"):
+            continue
 
-                exit_price = await _resolve_external_exit_price(
-                    interactive_brokers_session,
-                    db_symbol,
-                    fallback_price=fallback_entry_price,
-                )
-
-                temp_id = await _get_next_recovery_temp_id(database_connection)
-                now_iso = datetime.now(UTC).isoformat()
-                exit_action = "SELL" if e_action == "BUY" else "BUY"
-
-                async with transaction(database_connection):
-                    await database_connection.execute(
-                        """
-                        INSERT INTO orders (
-                            order_id, perm_id, parent_id, trade_group_id, account_id,
-                            bracket_role, symbol, sec_type, exchange, action, quantity,
-                            order_type, target_price, tif, strategy_name, status, transmitted_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            temp_id,
-                            None,
-                            entry_match["order_id"],
-                            e_group,
-                            e_account,
-                            "EXIT",
-                            db_symbol,
-                            e_sec_type,
-                            e_exchange,
-                            exit_action,
-                            int(close_qty),
-                            "MKT",
-                            str(exit_price),
-                            "GTC",
-                            strategy_name,
-                            "Filled",
-                            now_iso,
-                        ),
-                    )
-
-                    exec_id = f"RECOVERED_EXIT_{db_symbol}_{abs(temp_id)}"
-                    await database_connection.execute(
-                        """
-                        INSERT OR IGNORE INTO executions (exec_id, order_id, price, qty, commission, currency, executed_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            exec_id,
-                            temp_id,
-                            str(exit_price),
-                            str(close_qty),
-                            "0.0",
-                            "USD",
-                            now_iso,
-                        ),
-                    )
-
-                if trigger_settlement_callback is not None:
-                    try:
-                        await trigger_settlement_callback(e_group, e_account)
-                    except Exception as settl_err:
-                        logger.error(
-                            "Error triggering settlement for recovered external position close",
-                            trade_group_id=e_group,
-                            error=str(settl_err),
-                        )
-
-                alert_coro = notifier.send_external_liquidation_alert(
+        if order_id > 0 and order_status in ("Submitted", "PreSubmitted"):
+            try:
+                ib_order = Order(orderId=order_id)
+                cancel_result = interactive_brokers_session.cancelOrder(ib_order)
+                if inspect.isawaitable(cancel_result):
+                    await cancel_result
+                logger.info(
+                    "Cancelled orphaned child order at TWS",
+                    order_id=order_id,
                     symbol=db_symbol,
-                    quantity=close_qty,
-                    trade_group_id=e_group,
-                    account_id=e_account,
-                    cancelled_child_orders_count=cancelled_child_count,
-                    strategy_name=strategy_name,
+                    trade_group_id=trade_group_id,
                 )
-                if asyncio.iscoroutine(alert_coro) or hasattr(alert_coro, "__await__"):
-                    await alert_coro
+            except Exception as cancel_err:
+                logger.warning(
+                    "Error cancelling orphaned child order at TWS",
+                    order_id=order_id,
+                    error=str(cancel_err),
+                )
+
+        async with transaction(database_connection):
+            await database_connection.execute(
+                "UPDATE orders SET status = 'Cancelled' WHERE order_id = ?",
+                (order_id,),
+            )
+        cancelled_child_count += 1
+
+    return cancelled_child_count
+
+
+async def _recover_broker_position_deficit(
+    database_connection: aiosqlite.Connection,
+    interactive_brokers_session: IB,
+    notifier: TelegramNotifier,
+    trigger_settlement_callback: (
+        Callable[[str, str], Coroutine[Any, Any, None]] | None
+    ),
+    db_symbol: str,
+    db_net_qty: Decimal,
+    broker_qty: Decimal,
+    deficit_qty: Decimal,
+    tws_completed_orders: dict[int, Trade] | None = None,
+) -> None:
+    """Verarbeitet ein Broker-Positionsdefizit für ein einzelnes Symbol."""
+    logger.warning(
+        "Broker position deficit detected (position closed externally). Recovering to DB.",
+        symbol=db_symbol,
+        db_net_qty=float(db_net_qty),
+        broker_qty=float(broker_qty),
+        deficit_qty=float(deficit_qty),
+    )
+
+    cancelled_child_count = await _cancel_orphaned_child_orders(
+        database_connection, interactive_brokers_session, db_symbol
+    )
+
+    query_entries = """
+        SELECT o.order_id, o.trade_group_id, o.account_id, o.quantity, o.strategy_name,
+               o.sec_type, o.exchange, o.action
+        FROM orders o
+        LEFT JOIN trades_settlement ts
+            ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
+        WHERE o.symbol = ? AND o.bracket_role = 'ENTRY' AND o.status = 'Filled'
+          AND ts.trade_group_id IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM orders o_exit
+              WHERE o_exit.trade_group_id = o.trade_group_id
+                AND o_exit.bracket_role = 'EXIT'
+                AND o_exit.status = 'Filled'
+                AND o_exit.target_price IS NULL
+          )
+        ORDER BY o.order_id ASC
+    """
+    remaining_deficit = deficit_qty
+    async with database_connection.execute(query_entries, (db_symbol,)) as cursor:
+        unsettled_entries = await cursor.fetchall()
+
+    for entry_match in unsettled_entries:
+        if remaining_deficit <= Decimal("0.0"):
+            break
+
+        trade_group_id = entry_match["trade_group_id"]
+        account_id = entry_match["account_id"]
+        entry_qty = Decimal(str(entry_match["quantity"]))
+        sec_type = entry_match["sec_type"]
+        exchange = entry_match["exchange"]
+        entry_action = entry_match["action"]
+        strategy_name = entry_match["strategy_name"]
+
+        close_qty = min(remaining_deficit, entry_qty)
+        remaining_deficit -= close_qty
+
+        resolution = await _resolve_external_exit_price(
+            interactive_brokers_session,
+            db_symbol,
+            entry_action=entry_action,
+            tws_completed_orders=tws_completed_orders,
+        )
+
+        temp_id = await _get_next_recovery_temp_id(database_connection)
+        now_iso = datetime.now(UTC).isoformat()
+        exit_action = "SELL" if entry_action == "BUY" else "BUY"
+        target_price_value = (
+            str(resolution.price)
+            if resolution.has_verified_fill and resolution.price is not None
+            else None
+        )
+
+        async with transaction(database_connection):
+            await database_connection.execute(
+                """
+                INSERT INTO orders (
+                    order_id, perm_id, parent_id, trade_group_id, account_id,
+                    bracket_role, symbol, sec_type, exchange, action, quantity,
+                    order_type, target_price, tif, strategy_name, status, transmitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    temp_id,
+                    None,
+                    entry_match["order_id"],
+                    trade_group_id,
+                    account_id,
+                    "EXIT",
+                    db_symbol,
+                    sec_type,
+                    exchange,
+                    exit_action,
+                    int(close_qty),
+                    "MKT",
+                    target_price_value,
+                    "GTC",
+                    strategy_name,
+                    "Filled",
+                    now_iso,
+                ),
+            )
+
+            if resolution.has_verified_fill and resolution.price is not None:
+                exec_id = f"RECOVERED_EXIT_{db_symbol}_{abs(temp_id)}"
+                await database_connection.execute(
+                    """
+                    INSERT OR IGNORE INTO executions (
+                        exec_id, order_id, price, qty, commission, currency, executed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        exec_id,
+                        temp_id,
+                        str(resolution.price),
+                        str(close_qty),
+                        str(resolution.commission),
+                        "USD",
+                        now_iso,
+                    ),
+                )
+
+        if resolution.has_verified_fill and trigger_settlement_callback is not None:
+            try:
+                await trigger_settlement_callback(trade_group_id, account_id)
+            except Exception as settl_err:
+                logger.error(
+                    "Error triggering settlement for recovered external position close",
+                    trade_group_id=trade_group_id,
+                    error=str(settl_err),
+                )
+        elif not resolution.has_verified_fill:
+            logger.warning(
+                "External close recorded without verified TWS fill price; deferring settlement to IBKR Flex Query",
+                symbol=db_symbol,
+                trade_group_id=trade_group_id,
+                order_id=temp_id,
+            )
+
+        alert_coro = notifier.send_external_liquidation_alert(
+            symbol=db_symbol,
+            quantity=close_qty,
+            trade_group_id=trade_group_id,
+            account_id=account_id,
+            cancelled_child_orders_count=cancelled_child_count,
+            strategy_name=strategy_name,
+            pending_flex_settlement=not resolution.has_verified_fill,
+        )
+        if asyncio.iscoroutine(alert_coro) or hasattr(alert_coro, "__await__"):
+            await alert_coro
+
+
+def _resolve_vwap_from_fills(
+    matching_fills: list[Any],
+) -> ExternalExitResolution | None:
+    """Berechnet VWAP und Gesamtkommission aus verifizierten TWS-Exit-Fills."""
+    total_qty = Decimal("0.0")
+    weighted_price_sum = Decimal("0.0")
+    total_commission = Decimal("0.0")
+
+    for fill in matching_fills:
+        fill_price = parse_positive_decimal(getattr(fill.execution, "price", None))
+        fill_qty = parse_positive_decimal(getattr(fill.execution, "shares", None))
+        if fill_price is None or fill_qty is None:
+            continue
+        weighted_price_sum += fill_price * fill_qty
+        total_qty += fill_qty
+        report = getattr(fill, "commissionReport", None)
+        if report is not None:
+            raw_commission = getattr(report, "commission", None)
+            if raw_commission is not None:
+                commission_dec = Decimal(str(raw_commission))
+                if commission_dec >= Decimal("0.0") and commission_dec < Decimal("1e9"):
+                    total_commission += commission_dec
+
+    if total_qty <= Decimal("0.0"):
+        return None
+
+    vwap = (weighted_price_sum / total_qty).quantize(
+        Decimal("0.0001"), rounding=ROUND_HALF_UP
+    )
+    return ExternalExitResolution(
+        price=vwap,
+        commission=total_commission,
+        has_verified_fill=True,
+    )
 
 
 async def _resolve_external_exit_price(
     interactive_brokers_session: IB,
     symbol: str,
-    fallback_price: Decimal,
-) -> Decimal:
-    """Ermittelt den Ausführungspreis für eine extern geschlossene Position aus Fills."""
+    entry_action: str = "BUY",
+    tws_completed_orders: dict[int, Trade] | None = None,
+) -> ExternalExitResolution:
+    """Ermittelt den verifizierten Ausführungspreis einer extern geschlossenen Position.
+
+    Filtert strikt nach der erwarteten Exit-Richtung (SLD für Long, BOT für Short),
+    berechnet den VWAP über alle passenden Fills und prüft als zweite Stufe
+    tws_completed_orders. Gibt niemals einen ungeprüften Entry-Fallback als verifiziert zurück.
+    """
+    expected_fill_side = "SLD" if entry_action.strip().upper() == "BUY" else "BOT"
+    expected_order_action = "SELL" if entry_action.strip().upper() == "BUY" else "BUY"
+    norm_sym = normalize_symbol(symbol)
+
     try:
-        norm_sym = normalize_symbol(symbol)
         fills_fn = getattr(interactive_brokers_session, "fills", None)
         fills = fills_fn() if callable(fills_fn) else []
-        recent_fills = [
+        matching_fills = [
             fill
             for fill in fills
             if (
@@ -1133,18 +1314,52 @@ async def _resolve_external_exit_price(
                     local_symbol_a=getattr(fill.contract, "localSymbol", ""),
                 )
             )
-            and getattr(fill.execution, "side", "").upper() in ("SLD", "BOT")
+            and getattr(fill.execution, "side", "").upper() == expected_fill_side
         ]
-        if recent_fills:
-            latest_fill = recent_fills[-1]
-            return Decimal(str(latest_fill.execution.price))
+        if matching_fills:
+            resolved = _resolve_vwap_from_fills(matching_fills)
+            if resolved is not None:
+                return resolved
     except Exception as fill_err:
         logger.warning(
-            "Could not resolve external exit price from fills. Using fallback.",
+            "Could not resolve external exit price from fills.",
             symbol=symbol,
             error=str(fill_err),
         )
-    return fallback_price
+
+    if tws_completed_orders:
+        for trade in tws_completed_orders.values():
+            contract = getattr(trade, "contract", None)
+            order = getattr(trade, "order", None)
+            order_status = getattr(trade, "orderStatus", None)
+            if not (contract and order and order_status):
+                continue
+            if getattr(order_status, "status", "") != "Filled":
+                continue
+            if getattr(order, "action", "").upper() != expected_order_action:
+                continue
+            contract_sym = normalize_symbol(getattr(contract, "symbol", "") or "")
+            contract_local = normalize_symbol(
+                getattr(contract, "localSymbol", "") or ""
+            )
+            if norm_sym in (contract_sym, contract_local) or symbols_match(
+                contract_sym, norm_sym, local_symbol_a=contract_local
+            ):
+                avg_price = parse_positive_decimal(
+                    getattr(order_status, "avgFillPrice", None)
+                )
+                if avg_price is not None:
+                    return ExternalExitResolution(
+                        price=avg_price,
+                        commission=Decimal("0.0"),
+                        has_verified_fill=True,
+                    )
+
+    return ExternalExitResolution(
+        price=None,
+        commission=Decimal("0.0"),
+        has_verified_fill=False,
+    )
 
 
 async def _get_next_recovery_temp_id(database_connection: aiosqlite.Connection) -> int:

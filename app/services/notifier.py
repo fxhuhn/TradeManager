@@ -880,6 +880,7 @@ class TelegramNotifier:
         account_id: str,
         cancelled_child_orders_count: int = 0,
         strategy_name: str | None = None,
+        pending_flex_settlement: bool = False,
     ) -> bool:
         """Sendet eine Benachrichtigung bei externer oder manueller Positionsschließung."""
         rows: list[TreeRow] = [
@@ -896,16 +897,17 @@ class TelegramNotifier:
                     f"<code>{cancelled_child_orders_count}</code> Orders storniert (Short-Schutz)",
                 )
             )
-        rows.append(
-            (
-                "Aktion",
-                "Position wurde extern geschlossen (z. B. manuell via TWS / IBKR Mobile App). Trade-Gruppe final abgerechnet.",
-            )
+        action_text = (
+            "Position extern geschlossen — kein TWS-Ausführungskurs verfügbar. "
+            "Finales Settlement erfolgt automatisch via IBKR Flex Query."
+            if pending_flex_settlement
+            else "Position wurde extern geschlossen (z. B. manuell via TWS / IBKR Mobile App). Trade-Gruppe final abgerechnet."
         )
+        rows.append(("Aktion", action_text))
         message = build_tree_message(
             title="MANUELLE / EXTERNE SCHLIESSUNG",
             context=symbol,
-            emoji="ℹ️",
+            emoji="⏳" if pending_flex_settlement else "ℹ️",
             rows=rows,
         )
         return await self.send_message(message)

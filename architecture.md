@@ -243,6 +243,7 @@ This section provides a detailed reference of all public classes and functions i
 - `register_all` (Function/Method): Binds TwsCallbacksManager event handlers to TWS.
 - `on_connected` (Function/Method): Callback invoked when the socket connects to Gateway, resetting broker connection status to active.
 - `is_broker_connected` (Property): Indicates whether the WAN connection between TWS/Gateway and IBKR broker servers is active.
+- `broker_disconnected_since` (Property): UTC timestamp marking the start of an active broker WAN outage (or `None` when connected).
 - `broker_connected_event` (Property): Asyncio event synchronously cleared on Error 1100/2110 and set on reconnect/Error 1101/1102.
 - `on_order_status` (Function/Method): Callback invoked when order states transition.
 - `on_exec_details` (Function/Method): Callback for trade execution details.
@@ -251,6 +252,7 @@ This section provides a detailed reference of all public classes and functions i
 - `on_disconnected` (Function/Method): Handles disconnection events from the Gateway.
 - `extract_unassigned_execution_details` (Function): Extracts complete contract and execution attributes from unassigned TWS fill objects.
 - `handle_unassigned_execution` (Function): Logs detailed warnings for execution events not matching any local order in SQLite.
+- `is_disconnect_inactive_status` (Function): Pure check determining whether an `Inactive` TWS status is caused by a broker/socket disconnect and must not cancel open orders.
 - `is_loc_anomaly_check_warranted` (Function): Pure evaluation checking if a cancelled LOC order warrants an anomaly check based on bracket role, entry fill state, and sibling exit fills.
 
 
@@ -287,11 +289,13 @@ This section provides a detailed reference of all public classes and functions i
 - `resolve_active_future_contract` (Function): Dynamically resolves the active CME future contract with highest volume, strictly filtering out contracts with less than the configured minimum days to expiration.
 
 ### 4.15 Module: `app.trading.recovery`
+- `ExternalExitResolution` (Class): Immutable dataclass encapsulating verified exit VWAP price, commissions, and verification status for external position closes.
 - `should_requeue_unconfirmed_order` (Function): Pure check determining whether a Submitted order without `perm_id` missing from TWS has exceeded the 30s grace period for re-transmission.
 - `run_recovery` (Function): Restores system database matching gateway states using live `reqOpenOrdersAsync()` responses.
 - `fetch_active_orders` (Function): Requests outstanding execution brackets.
 - `fetch_completed_orders` (Function): Fetches finalized bracket details.
-- `reconcile_broker_positions` (Function): Reconciles live IBKR positions with local database, auto-recovering unassigned positions into orders and executions tables.
+- `fetch_executions` (Function): Asynchronously fetches available execution fills from TWS (`reqExecutionsAsync`).
+- `reconcile_broker_positions` (Function): Reconciles live IBKR positions with local database, auto-recovering unassigned positions and external closes (deferring settlement to Flex Query when no verified TWS fill exists).
 
 
 ### 4.16 Module: `app.trading.retry`
@@ -337,6 +341,7 @@ This section provides a detailed reference of all public classes and functions i
   - `heartbeat_loop` (Method)
   - `database_backup_loop` (Method)
   - `flex_query_sync_loop` (Method)
+- `should_escalate_wan_outage` (Function): Pure evaluation determining whether a sustained IBKR WAN outage during Mon–Fri 06:30–22:30 Europe/Berlin should trigger an interactive restart alert.
 - `signal_handler` (Function): Receives OS signals for cleanup.
 - `connect_to_tws` (Function): Establishes gateway network socket connection.
 

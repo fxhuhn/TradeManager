@@ -31,6 +31,8 @@ class TwsConfig:
     heartbeat_interval_s: float = 60.0
     heartbeat_timeout_s: float = 15.0
     whatif_timeout_s: float = 10.0
+    wan_outage_alert_threshold_s: int = 600
+    wan_outage_repeat_alert_s: int = 3600
 
 
 @dataclass(frozen=True)
@@ -237,6 +239,12 @@ def _parse_tws_config(
             or environment_variables.get("TWS_WHATIF_TIMEOUT_S")
             or tws_data.get("whatif_timeout_s"),
             10.0,
+        ),
+        wan_outage_alert_threshold_s=max(
+            60, _to_int(tws_data.get("wan_outage_alert_threshold_s"), 600)
+        ),
+        wan_outage_repeat_alert_s=max(
+            300, _to_int(tws_data.get("wan_outage_repeat_alert_s"), 3600)
         ),
     )
 

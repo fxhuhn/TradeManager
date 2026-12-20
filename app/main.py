@@ -13,6 +13,7 @@ import socket
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
@@ -54,6 +55,57 @@ MAINTENANCE_WINDOW_WEEKDAY: int = (
 )
 MAINTENANCE_WINDOW_HOUR: int = 12
 MAINTENANCE_WINDOW_DURATION_MINUTES: int = 5
+BERLIN_TIMEZONE: ZoneInfo = ZoneInfo("Europe/Berlin")
+WAN_WATCHDOG_START_MINUTES: int = 6 * 60 + 30  # 06:30 Europe/Berlin
+WAN_WATCHDOG_END_MINUTES: int = 22 * 60 + 30  # 22:30 Europe/Berlin
+
+
+def should_escalate_wan_outage(
+    disconnected_since: datetime | None,
+    now_utc: datetime,
+    threshold_seconds: float,
+    last_alert_at: datetime | None,
+    repeat_interval_seconds: float,
+) -> bool:
+    """Prüft seiteneffektfrei, ob ein anhaltender IBKR-WAN-Ausfall eskaliert werden soll.
+
+    Aktiv ausschließlich an Handelstagen (Mo–Fr) zwischen 06:30 und 22:30 Europe/Berlin,
+    um Fehlalarme während nächtlicher Resets (00:00–06:30) und Wochenendwartungen (Sa/So)
+    zuverlässig auszuschließen.
+    """
+    if disconnected_since is None:
+        return False
+
+    now_normalized = (
+        now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+    )
+    now_berlin = now_normalized.astimezone(BERLIN_TIMEZONE)
+    if now_berlin.weekday() >= 5:
+        return False
+
+    minutes_of_day = now_berlin.hour * 60 + now_berlin.minute
+    if not (WAN_WATCHDOG_START_MINUTES <= minutes_of_day <= WAN_WATCHDOG_END_MINUTES):
+        return False
+
+    since_normalized = (
+        disconnected_since
+        if disconnected_since.tzinfo is not None
+        else disconnected_since.replace(tzinfo=UTC)
+    )
+    outage_duration_s = (now_normalized - since_normalized).total_seconds()
+    if outage_duration_s < threshold_seconds:
+        return False
+
+    if last_alert_at is None:
+        return True
+
+    last_alert_normalized = (
+        last_alert_at
+        if last_alert_at.tzinfo is not None
+        else last_alert_at.replace(tzinfo=UTC)
+    )
+    since_last_alert_s = (now_normalized - last_alert_normalized).total_seconds()
+    return since_last_alert_s >= repeat_interval_seconds
 
 
 def _format_container_status_display(
@@ -124,6 +176,7 @@ class TradingSystemOrchestrator:
         self.shutdown_event: asyncio.Event = asyncio.Event()
         self.callbacks_manager: TwsCallbacksManager | None = None
         self.reconnect_event: asyncio.Event = asyncio.Event()
+        self._last_wan_outage_alert_at: datetime | None = None
 
         self.container_manager: DockerContainerManager = (
             container_manager
@@ -745,6 +798,43 @@ class TradingSystemOrchestrator:
             return
 
         await self._send_ping_and_handle_timeout()
+        await self._check_wan_outage_escalation()
+
+    async def _check_wan_outage_escalation(self) -> None:
+        """Eskaliert anhaltende Broker-WAN-Ausfälle (Error 1100/2110) im Handelsfenster."""
+        if self.callbacks_manager is None:
+            return
+
+        if self.callbacks_manager.is_broker_connected:
+            self._last_wan_outage_alert_at = None
+            return
+
+        now_utc = datetime.now(UTC)
+        disconnected_since = self.callbacks_manager.broker_disconnected_since
+        if not should_escalate_wan_outage(
+            disconnected_since=disconnected_since,
+            now_utc=now_utc,
+            threshold_seconds=float(self.config.tws.wan_outage_alert_threshold_s),
+            last_alert_at=self._last_wan_outage_alert_at,
+            repeat_interval_seconds=float(self.config.tws.wan_outage_repeat_alert_s),
+        ):
+            return
+
+        outage_minutes = (
+            int((now_utc - disconnected_since).total_seconds() // 60)
+            if disconnected_since is not None
+            else 0
+        )
+        logger.error(
+            "Broker WAN outage exceeded threshold during trading window. Sending interactive restart alert.",
+            outage_minutes=outage_minutes,
+            threshold_seconds=self.config.tws.wan_outage_alert_threshold_s,
+        )
+        self._last_wan_outage_alert_at = now_utc
+        await self.notifier.send_interactive_reconnect_alert(
+            title=f"IBKR BROKER WAN-AUSFALL ({outage_minutes} Min.)",
+            container_name=self.config.telegram.ibkr_container_name,
+        )
 
     def _is_inside_maintenance_window(self) -> bool:
         """Prüft, ob die aktuelle Uhrzeit im wöchentlichen Restart-Fenster (Sonntag 12:00) liegt.

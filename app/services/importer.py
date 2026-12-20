@@ -1020,7 +1020,13 @@ async def _upsert_trade_group_legs(
                     continue
 
                 async with db.execute(
-                    "SELECT order_id, status FROM orders WHERE account_id = ? AND trade_group_id = ? AND bracket_role = ? AND order_type = ?",
+                    """
+                    SELECT order_id, status FROM orders
+                    WHERE account_id = ? AND trade_group_id = ? AND bracket_role = ? AND order_type = ?
+                    ORDER BY CASE WHEN status IN ('PreSubmitted', 'Submitted', 'Filled') THEN 0 ELSE 1 END,
+                             order_id DESC
+                    LIMIT 1
+                    """,
                     (account_id, trade_group_id, leg.bracket_role, leg.order_type),
                 ) as cursor:
                     child_row = await cursor.fetchone()

@@ -288,113 +288,148 @@ class FlexReconciliationService:
                 },
             )
 
-            async with transaction(self._db):
-                # 1. Prüfen, ob eine AKTIVE EXIT-Order existiert (niemals historische Cancelled-Orders überschreiben!)
-                query_exit = (
-                    "SELECT order_id FROM orders "
-                    "WHERE trade_group_id = ? AND bracket_role = 'EXIT' "
-                    "AND status IN ('Created', 'Submitted', 'PreSubmitted') LIMIT 1"
-                )
-                exit_order_id: int | None = None
-                async with self._db.execute(query_exit, (trade_group_id,)) as cursor:
-                    exit_row = await cursor.fetchone()
-                    if exit_row:
-                        exit_order_id = int(exit_row[0])
+            try:
+                async with transaction(self._db):
+                    # 1. Prüfen, ob eine AKTIVE EXIT-Order existiert (niemals historische Cancelled-Orders überschreiben!)
+                    query_exit = (
+                        "SELECT order_id FROM orders "
+                        "WHERE trade_group_id = ? AND bracket_role = 'EXIT' "
+                        "AND status IN ('Created', 'Submitted', 'PreSubmitted') LIMIT 1"
+                    )
+                    exit_order_id: int | None = None
+                    async with self._db.execute(
+                        query_exit, (trade_group_id,)
+                    ) as cursor:
+                        exit_row = await cursor.fetchone()
+                        if exit_row:
+                            exit_order_id = int(exit_row[0])
 
-                # 2. Übrige offene Child-Orders (SL, TP, EXIT) stornieren
-                if exit_order_id is not None:
-                    await self._db.execute(
-                        """
-                        UPDATE orders
-                        SET status = 'Cancelled'
-                        WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
-                          AND status IN ('Created', 'Submitted', 'PreSubmitted')
-                          AND order_id != ?
-                        """,
-                        (trade_group_id, exit_order_id),
-                    )
-                    await self._db.execute(
-                        "UPDATE orders SET status = 'Filled' WHERE order_id = ?",
-                        (exit_order_id,),
-                    )
-                else:
-                    await self._db.execute(
-                        """
-                        UPDATE orders
-                        SET status = 'Cancelled'
-                        WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
-                          AND status IN ('Created', 'Submitted', 'PreSubmitted')
-                        """,
-                        (trade_group_id,),
-                    )
+                    # 1b. Falls keine aktive EXIT-Order existiert, Pending-Flex-Exit-Order aus Recovery wiederverwenden
+                    if exit_order_id is None:
+                        query_pending_flex = (
+                            "SELECT o.order_id FROM orders o "
+                            "WHERE o.trade_group_id = ? AND o.account_id = ? "
+                            "AND o.bracket_role = 'EXIT' AND o.status = 'Filled' "
+                            "AND o.order_id < 0 AND o.target_price IS NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.order_id = o.order_id) "
+                            "ORDER BY o.order_id ASC LIMIT 1"
+                        )
+                        async with self._db.execute(
+                            query_pending_flex, (trade_group_id, trade.account_id)
+                        ) as cursor:
+                            pending_row = await cursor.fetchone()
+                            if pending_row:
+                                exit_order_id = int(pending_row[0])
+                                await self._db.execute(
+                                    "UPDATE orders SET quantity = ?, target_price = ? WHERE order_id = ?",
+                                    (
+                                        int(trade.quantity),
+                                        str(trade.price),
+                                        exit_order_id,
+                                    ),
+                                )
 
-                # Falls keine EXIT-Order existiert, synthetische EXIT-Order anlegen
-                if exit_order_id is None:
-                    idempotency_digest = hashlib.sha256(
-                        f"FLEX_EXIT_{trade_group_id}_{trade.account_id}".encode()
-                    ).hexdigest()
-                    exit_order_id = -1 * (
-                        int(idempotency_digest[:12], 16) % 1_000_000_000 + 1
+                    # 2. Übrige offene Child-Orders (SL, TP, EXIT) stornieren
+                    if exit_order_id is not None:
+                        await self._db.execute(
+                            """
+                            UPDATE orders
+                            SET status = 'Cancelled'
+                            WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
+                              AND status IN ('Created', 'Submitted', 'PreSubmitted')
+                              AND order_id != ?
+                            """,
+                            (trade_group_id, exit_order_id),
+                        )
+                        await self._db.execute(
+                            "UPDATE orders SET status = 'Filled' WHERE order_id = ?",
+                            (exit_order_id,),
+                        )
+                    else:
+                        await self._db.execute(
+                            """
+                            UPDATE orders
+                            SET status = 'Cancelled'
+                            WHERE trade_group_id = ? AND bracket_role IN ('SL', 'TP', 'EXIT')
+                              AND status IN ('Created', 'Submitted', 'PreSubmitted')
+                            """,
+                            (trade_group_id,),
+                        )
+
+                    # Falls keine EXIT-Order existiert, synthetische EXIT-Order anlegen
+                    if exit_order_id is None:
+                        idempotency_digest = hashlib.sha256(
+                            f"FLEX_EXIT_{trade_group_id}_{trade.account_id}_{trade.trade_id}".encode()
+                        ).hexdigest()
+                        exit_order_id = -1 * (
+                            int(idempotency_digest[:12], 16) % 1_000_000_000 + 1
+                        )
+                        await self._db.execute(
+                            """
+                            INSERT INTO orders (
+                                order_id, perm_id, parent_id, trade_group_id, account_id,
+                                bracket_role, symbol, sec_type, exchange, action, quantity,
+                                order_type, target_price, tif, strategy_name, status, transmitted_at
+                            ) VALUES (?, NULL, ?, ?, ?, 'EXIT', ?, ?, ?, ?, ?, 'MKT', ?, 'DAY', ?, 'Filled', CURRENT_TIMESTAMP)
+                            """,
+                            (
+                                exit_order_id,
+                                action.matched_parent_order_id,
+                                trade_group_id,
+                                trade.account_id,
+                                action.symbol or trade.symbol,
+                                action.sec_type,
+                                normalize_routing_exchange(
+                                    action.sec_type or trade.sec_type,
+                                    trade.exchange,
+                                ),
+                                trade.buy_sell,
+                                int(trade.quantity),
+                                str(trade.price),
+                                action.strategy_name,
+                            ),
+                        )
+
+                    # 3. Execution eintragen
+                    exec_id = (
+                        trade.trade_id or f"FLEX_EXEC_{trade_group_id}_{exit_order_id}"
                     )
                     await self._db.execute(
                         """
-                        INSERT INTO orders (
-                            order_id, perm_id, parent_id, trade_group_id, account_id,
-                            bracket_role, symbol, sec_type, exchange, action, quantity,
-                            order_type, target_price, tif, strategy_name, status, transmitted_at
-                        ) VALUES (?, NULL, ?, ?, ?, 'EXIT', ?, ?, ?, ?, ?, 'MKT', ?, 'DAY', ?, 'Filled', CURRENT_TIMESTAMP)
+                        INSERT INTO executions (
+                            exec_id, order_id, price, qty, commission, currency, executed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (exec_id) DO NOTHING
                         """,
                         (
+                            exec_id,
                             exit_order_id,
-                            action.matched_parent_order_id,
-                            trade_group_id,
-                            trade.account_id,
-                            action.symbol or trade.symbol,
-                            action.sec_type,
-                            normalize_routing_exchange(
-                                action.sec_type or trade.sec_type,
-                                trade.exchange,
-                            ),
-                            trade.buy_sell,
-                            int(trade.quantity),
                             str(trade.price),
-                            action.strategy_name,
+                            str(trade.quantity),
+                            str(abs(trade.total_commission)),
+                            trade.currency,
+                            parse_ibkr_date(trade.date_time),
                         ),
                     )
+                    reconciled_trades_count += 1
+                    existing_exec_ids.add(exec_id)
 
-                # 3. Execution eintragen
-                exec_id = (
-                    trade.trade_id or f"FLEX_EXEC_{trade_group_id}_{exit_order_id}"
+                # 4. Settlement anstoßen
+                settled = await settle_trade_group(
+                    self._db,
+                    trade_group_id=trade_group_id,
+                    account_id=trade.account_id,
+                    notifier=self._notifier,
                 )
-                await self._db.execute(
-                    """
-                    INSERT INTO executions (
-                        exec_id, order_id, price, qty, commission, currency, executed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (exec_id) DO NOTHING
-                    """,
-                    (
-                        exec_id,
-                        exit_order_id,
-                        str(trade.price),
-                        str(trade.quantity),
-                        str(abs(trade.total_commission)),
-                        trade.currency,
-                        parse_ibkr_date(trade.date_time),
-                    ),
+                if settled:
+                    settled_trades_count += 1
+            except Exception as reconcile_error:
+                logger.exception(
+                    "Flex Query Reconciliation: Fehler beim Nachbuchen von %s (%s); fahre mit übrigen Trades fort: %s",
+                    trade_group_id,
+                    trade.symbol,
+                    reconcile_error,
                 )
-                reconciled_trades_count += 1
-                existing_exec_ids.add(exec_id)
-
-            # 4. Settlement anstoßen
-            settled = await settle_trade_group(
-                self._db,
-                trade_group_id=trade_group_id,
-                account_id=trade.account_id,
-                notifier=self._notifier,
-            )
-            if settled:
-                settled_trades_count += 1
 
         return reconciled_trades_count, settled_trades_count
 

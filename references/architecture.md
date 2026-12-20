@@ -41,7 +41,7 @@ Records intended and submitted orders.
 | `transmitted_at` | `TIMESTAMP` | `NULLABLE` | Timestamp when successfully sent to TWS. |
 
 * **Constraints & Indexes**:
-  * `UNIQUE (account_id, trade_group_id, bracket_role, order_type)`: Prevents duplicate roles under same order types within a trade group.
+  * `idx_orders_active_unique`: Unique partial index on `(account_id, trade_group_id, bracket_role, order_type) WHERE status IN ('Created', 'Submitted', 'PreSubmitted')` — prevents duplicate open intents while permitting historical terminal records (`Filled`, `Cancelled`, `Error`).
   * `FOREIGN KEY (parent_id) REFERENCES orders (order_id) ON UPDATE CASCADE ON DELETE SET NULL`
   * `idx_orders_perm_id`: Unique partial index on `perm_id` WHERE `perm_id IS NOT NULL AND perm_id != 0`.
   * `idx_orders_trade_group`: Index on `trade_group_id`.

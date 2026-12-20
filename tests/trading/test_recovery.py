@@ -879,24 +879,33 @@ async def test_reconcile_broker_positions_detects_deficit_and_cancels_child_orde
         row = await cursor.fetchone()
         assert row["status"] == "Cancelled"
 
-    # Verifikation: Synthetische EXIT Order angelegt
+    # Verifikation: Synthetische EXIT Order ohne Fake-Preis angelegt, keine Fake-Execution
     async with db.execute(
-        "SELECT order_id, bracket_role, status, quantity, action FROM orders WHERE trade_group_id = 'TG_LIQ_MNQ' AND bracket_role = 'EXIT'"
+        "SELECT order_id, bracket_role, status, quantity, action, target_price FROM orders WHERE trade_group_id = 'TG_LIQ_MNQ' AND bracket_role = 'EXIT'"
     ) as cursor:
         exit_order = await cursor.fetchone()
         assert exit_order is not None
         assert exit_order["status"] == "Filled"
         assert exit_order["action"] == "SELL"
         assert exit_order["quantity"] == 1
+        assert exit_order["target_price"] is None
 
-    # Verifikation: Settlement getriggert & Notfall-Alarm versendet
-    mock_trigger_settlement.assert_called_once_with("TG_LIQ_MNQ", "U12345")
+    async with db.execute(
+        "SELECT COUNT(*) FROM executions WHERE order_id = ?",
+        (exit_order["order_id"],),
+    ) as cursor:
+        exec_count = (await cursor.fetchone())[0]
+        assert exec_count == 0
+
+    # Verifikation: Ohne TWS-Fill kein vorschnelles Settlement, stattdessen Pending-Flex-Hinweis
+    mock_trigger_settlement.assert_not_called()
     mock_notifier.send_external_liquidation_alert.assert_called_once()
     kwargs = mock_notifier.send_external_liquidation_alert.call_args[1]
     assert kwargs["symbol"] == "MNQZ6"
     assert kwargs["quantity"] == Decimal("1.0")
     assert kwargs["trade_group_id"] == "TG_LIQ_MNQ"
     assert kwargs["cancelled_child_orders_count"] == 1
+    assert kwargs["pending_flex_settlement"] is True
 
 
 @pytest.mark.parametrize(
