@@ -115,7 +115,7 @@ The system is constructed around a strict set of architectural rules to ensure d
 2. **PnL & VWAP Consolidation**: Upon exit fill, the settlement module fetches execution entries, calculates average entry/exit VWAP, commissions, slippage, and net PnL, then persists the record in `trades_settlement`.
 3. **Telegram Notification**: Formatted HTML summaries are sent via the rate-limited Telegram client.
 4. **Background Alerting**: An independent watchdog scans the database for stuck orders (no status change for over threshold time) or excessive slippage and reports anomalies immediately.
-5. **Position Reconciliation & Liquidation Recovery**: Periodic reconciliation (`reconcile_broker_positions`) compares local positions against broker holdings. Discrepancies where local size exceeds broker holdings (`delta_qty < 0`, e.g. from BaFin Negative Equity Protection liquidations) trigger automatic cancellation of active child exit orders (`SL`, `TP`, `EXIT`), synthetic settlement generation, and high-priority Telegram alerts.
+5. **Position Reconciliation & Liquidation Recovery**: Periodic reconciliation (`reconcile_broker_positions`) compares signed local net positions against broker holdings across Long, Short, and netted Long+Short pairs (`delta_qty = broker_qty - db_net_qty`). External closes or buy-ins trigger group-scoped cancellation of orphaned child exit orders (`SL`, `TP`, `EXIT`), synthetic settlement generation, and high-priority Telegram alerts.
 
 ---
 
@@ -260,6 +260,9 @@ This section provides a detailed reference of all public classes and functions i
 - `ErrorClass` (Class): Enumeration classifying IBKR error severity.
 - `classify_error_code` (Function): Categorizes error codes into actionable retry/fail classes.
 - `is_read_only_error` (Function): Evaluates whether a TWS error code or message indicates that the API interface is in Read-Only mode.
+- `is_short_locate_error` (Function): Evaluates whether a TWS error code or message indicates a short-locate or hard-to-borrow rejection (e.g. Error 201 no shares available to short).
+- `register_short_locate_rejection` (Function): Registers an order ID rejected due to short-locate/HTB unavailability so daily CSV archiving preserves `.bak`.
+- `consume_short_locate_rejections` (Function): Consumes and returns registered short-locate rejected order IDs for a processed batch.
 - `is_reauthorization_error` (Function): Evaluates whether a TWS error code or message indicates a 2FA/token reauthorization requirement in the Client Portal.
 - `is_pre_market_hold_notice` (Function): Checks whether an error code, message or whyHeld indicates a pre-market order hold notice (399/2109).
 - `is_trade_pre_market_held` (Function): Evaluates whether an ib_async Trade is held pre-market without real fatal errors.

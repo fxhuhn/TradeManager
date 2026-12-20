@@ -55,7 +55,7 @@ flowchart LR
 
 ## 3. Spaltenspezifikation (Vollständige Referenz)
 
-Jede Zeile in der CSV-Datei repräsentiert ein einzelnes **Order-Leg**. Die Datei muss exakt die folgenden **12 Spalten** enthalten:
+Jede Zeile in der CSV-Datei repräsentiert ein einzelnes **Order-Leg**. Die Datei enthält **12 Pflicht-/Standardspalten** sowie eine **optionale 13. Spalte (`currency`)**:
 
 | Spalte | Datentyp | Pflicht | Erlaubte Werte | Beschreibung & Validierungsregeln |
 | :--- | :--- | :---: | :--- | :--- |
@@ -70,7 +70,8 @@ Jede Zeile in der CSV-Datei repräsentiert ein einzelnes **Order-Leg**. Die Date
 | `order_type` | Enum | **Ja** | `LMT`, `STP`, `MKT`, `MOC` | Ausführungstyp für die TWS (Limit, Stop, Market, Market-on-Close). |
 | `target_price` | Dezimal | **Bedingt** | Zahl mit Punkt (z. B. `185.50`) | **Pflicht** bei `LMT` und `STP` (> 0.00). Bei `MKT` und `MOC` leer lassen oder `0.00` eintragen. |
 | `tif` | Enum | Nein | `GTC`, `DAY`, `OPG` | Time-In-Force. Standardwert ist `GTC`, falls leer gelassen. |
-| `strategy_name` | Text | Nein | String (z. B. `Momentum`, `DipBuyer`, `BounceBandit`) | Name der Signal-Strategie. Steuert strategie-spezifische Transformationsregeln im TradeManager. |
+| `strategy_name` | Text | Nein | String (z. B. `Momentum`, `DipBuyer`, `BounceBandit`, `IkarusFade`) | Name der Signal-Strategie. Steuert strategie-spezifische Transformations- und Sizing-Regeln im TradeManager. |
+| `currency` | Text | Nein | Leer `""` oder 3-stelliger ISO-Code (z. B. `USD`, `EUR`) | Optionale Währungsangabe (13. Spalte). Leer oder fehlend fällt auf den Standard zurück (`USD` für US-Aktien, `EUR` für `.DE`). |
 
 ---
 

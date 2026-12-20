@@ -33,7 +33,9 @@ from app.trading.error_codes import (
     classify_error_code,
     is_pre_market_hold_notice,
     is_read_only_error,
+    is_short_locate_error,
     is_trade_pre_market_held,
+    register_short_locate_rejection,
 )
 from app.trading.order_builder import (
     is_past_loc_gtd_cutoff,
@@ -1984,13 +1986,25 @@ class TwsCallbacksManager:
         if request_id <= 0:
             return
 
+        if is_short_locate_error(error_code, error_string):
+            register_short_locate_rejection(request_id)
+
+        already_in_error = False
         db = await self.db_factory()
         try:
             async with transaction(db):
-                await db.execute(
-                    "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+                async with db.execute(
+                    "SELECT status FROM orders WHERE order_id = ?",
                     (request_id,),
-                )
+                ) as cursor:
+                    existing_row = await cursor.fetchone()
+                if existing_row is not None and existing_row["status"] == "Error":
+                    already_in_error = True
+                else:
+                    await db.execute(
+                        "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+                        (request_id,),
+                    )
         except Exception as exception:
             logger.error(
                 "Error updating DB for fatal order",
@@ -2000,6 +2014,14 @@ class TwsCallbacksManager:
             return
         finally:
             await db.close()
+
+        if already_in_error:
+            logger.debug(
+                "Skipping duplicate error notification: order already marked Error",
+                order_id=request_id,
+                code=error_code,
+            )
+            return
 
         await self._dispatch_failed_order_alert(
             order_id=request_id,

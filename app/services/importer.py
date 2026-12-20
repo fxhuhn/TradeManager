@@ -26,6 +26,7 @@ from app.core.logging_setup import TAG_FILE_ERROR
 from app.core.models import LegRow
 from app.services.csv_reader import load_csv, validate_group
 from app.services.notifier import TelegramNotifier
+from app.trading.error_codes import consume_short_locate_rejections
 from app.trading.future_resolver import resolve_active_future_contract
 
 logger = structlog.get_logger()
@@ -52,6 +53,7 @@ class BatchCashBudget:
 
     available_futures_cash: Decimal
     allocated_equity_funds: Decimal = Decimal("0.0")
+    allocated_equity_margin: Decimal = Decimal("0.0")
 
 
 async def csv_directory_watcher(
@@ -242,8 +244,14 @@ async def run_csv_import(
                 error=str(budget_error),
             )
 
+    # Reine Exit-Gruppen (ohne ENTRY) stets vor neuen ENTRY-Gruppen verarbeiten (Same-Day-Re-Entry / Cover-Priorität)
+    ordered_groups = sorted(
+        grouped_legs.items(),
+        key=lambda item: any(leg.bracket_role == "ENTRY" for leg in item[1]),
+    )
+
     imported_group_ids: list[str] = []
-    for trade_group_id, raw_legs in grouped_legs.items():
+    for trade_group_id, raw_legs in ordered_groups:
         is_queued = await _process_and_upsert_group(
             db=db,
             interactive_brokers=interactive_brokers,
@@ -343,6 +351,25 @@ async def _process_daily_csv_file(
                             "status": row["status"],
                         }
                     )
+
+            # Fachliche Short-Locate-/HTB-Ablehnungen (Error 201) verschieben die Tages-CSV nicht nach .err
+            error_order_ids = [
+                int(item["order_id"])
+                for item in failed_orders_summary
+                if item["status"] == "Error" and isinstance(item["order_id"], int)
+            ]
+            short_locate_rejected_ids = consume_short_locate_rejections(error_order_ids)
+            if short_locate_rejected_ids:
+                logger.info(
+                    "Excluding short-locate/HTB rejected orders from .err archiving (CSV remains .bak)",
+                    file=csv_file.name,
+                    short_locate_order_ids=sorted(short_locate_rejected_ids),
+                )
+                failed_orders_summary = [
+                    item
+                    for item in failed_orders_summary
+                    if item["order_id"] not in short_locate_rejected_ids
+                ]
 
             if failed_orders_summary:
                 has_failed_or_cancelled = True
@@ -720,12 +747,13 @@ async def _process_and_upsert_group(
                 str(config.strategy_limits[strategy_name])
             )
 
+        margin_multiplier = Decimal(str(config.account.margin_multiplier_factor))
         effective_available_funds = balance_metrics.available_funds_value
         effective_total_cash = balance_metrics.total_cash_value
         if batch_cash_budget is not None:
             effective_available_funds = max(
                 Decimal("0.0"),
-                effective_available_funds - batch_cash_budget.allocated_equity_funds,
+                effective_available_funds - batch_cash_budget.allocated_equity_margin,
             )
             effective_total_cash = max(
                 Decimal("0.0"),
@@ -736,9 +764,7 @@ async def _process_and_upsert_group(
             net_liquidation_value=balance_metrics.net_liquidation_value,
             available_funds_value=effective_available_funds,
             total_cash_value=effective_total_cash,
-            margin_multiplier_factor=Decimal(
-                str(config.account.margin_multiplier_factor)
-            ),
+            margin_multiplier_factor=margin_multiplier,
             sizing_mode=config.account.sizing_mode,
             allocation_limit_percentage=strategy_limit_percentage,
         )
@@ -808,9 +834,17 @@ async def _process_and_upsert_group(
             return False
 
         if batch_cash_budget is not None and entry_leg.target_price is not None:
-            batch_cash_budget.allocated_equity_funds += (
-                Decimal(str(target_quantity)) * entry_leg.target_price
-            )
+            allocated_notional = Decimal(str(target_quantity)) * entry_leg.target_price
+            batch_cash_budget.allocated_equity_funds += allocated_notional
+            if (
+                config.account.sizing_mode == "margin_adjusted_capital"
+                and margin_multiplier > Decimal("0.0")
+            ):
+                batch_cash_budget.allocated_equity_margin += (
+                    allocated_notional / margin_multiplier
+                )
+            else:
+                batch_cash_budget.allocated_equity_margin += allocated_notional
 
     if not entry_leg:
         # 1. Prüfen, ob die Trade-Gruppe bereits final abgewickelt (settled) ist

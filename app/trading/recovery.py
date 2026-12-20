@@ -513,11 +513,20 @@ async def _try_recover_indirect_entry_fill(
         local_order.parent_id == order_id and local_order.order_id in tws_active_orders
         for local_order in local_orders
     )
-    has_position = _has_live_position(
-        interactive_brokers_session, order.account_id, order.symbol
-    )
+    has_unrecorded_directional_position = False
+    if not has_active_child:
+        broker_net_qty = _get_live_net_position_qty(
+            interactive_brokers_session, order.account_id, order.symbol
+        )
+        db_positions = await _load_open_db_positions(database_connection)
+        db_net_qty = db_positions.get(normalize_symbol(order.symbol), Decimal("0.0"))
+        unrecorded_delta = broker_net_qty - db_net_qty
+        if order.action.strip().upper() == "BUY":
+            has_unrecorded_directional_position = unrecorded_delta > Decimal("0.0")
+        else:
+            has_unrecorded_directional_position = unrecorded_delta < Decimal("0.0")
 
-    if not (has_active_child or has_position):
+    if not (has_active_child or has_unrecorded_directional_position):
         return False
 
     logger.info(
@@ -627,13 +636,16 @@ async def _recover_created_order(
         groups_to_requeue.add(order.trade_group_id)
 
 
-def _has_live_position(interactive_brokers: IB, account_id: str, symbol: str) -> bool:
-    """Prüft, ob für das Symbol eine offene Position im Depot vorhanden ist.
+def _get_live_net_position_qty(
+    interactive_brokers: IB, account_id: str, symbol: str
+) -> Decimal:
+    """Ermittelt die signierte Netto-Position für ein Symbol und Konto beim Broker.
 
     Unterstützt sowohl Standard-Aktien (symbol) als auch Futures, bei denen
     IBKR das Root-Symbol (z. B. MNQ) und das Kontrakt-Symbol (z. B. MNQU6) trennt.
     """
     target_symbol = normalize_symbol(symbol)
+    net_qty = Decimal("0.0")
     for position in interactive_brokers.positions():
         if position.account != account_id:
             continue
@@ -647,16 +659,13 @@ def _has_live_position(interactive_brokers: IB, account_id: str, symbol: str) ->
             if isinstance(raw_local_symbol, str)
             else ""
         )
-        if (
-            target_symbol in (contract_symbol, contract_local_symbol)
-            or symbols_match(
-                contract_symbol,
-                target_symbol,
-                local_symbol_a=contract_local_symbol,
-            )
-        ) and abs(position.position) > 0:
-            return True
-    return False
+        if target_symbol in (contract_symbol, contract_local_symbol) or symbols_match(
+            contract_symbol,
+            target_symbol,
+            local_symbol_a=contract_local_symbol,
+        ):
+            net_qty += Decimal(str(position.position))
+    return net_qty
 
 
 async def _save_missing_executions(
@@ -754,6 +763,113 @@ async def _save_missing_executions(
             )
 
 
+async def _record_unassigned_position(
+    database_connection: aiosqlite.Connection,
+    notifier: TelegramNotifier,
+    symbol: str,
+    sec_type: str,
+    exchange: str,
+    pos: Any,
+    broker_qty: Decimal,
+    db_net_qty: Decimal,
+    signed_surplus_qty: Decimal,
+) -> None:
+    """Erfasst eine unzugeordnete Broker-Position (Long oder Short) als synthetischen ENTRY in SQLite."""
+    surplus_abs_qty = abs(signed_surplus_qty)
+    if int(surplus_abs_qty) <= 0:
+        return
+
+    entry_action = "BUY" if signed_surplus_qty > Decimal("0.0") else "SELL"
+    account_id = pos.account
+    raw_avg_cost = Decimal(str(pos.avgCost)).quantize(
+        Decimal("0.0001"), rounding=ROUND_HALF_UP
+    )
+    multiplier = get_contract_multiplier(symbol, sec_type=sec_type)
+    if sec_type == "FUT" and multiplier > Decimal("0.0"):
+        avg_cost = (raw_avg_cost / multiplier).quantize(
+            Decimal("0.0001"), rounding=ROUND_HALF_UP
+        )
+    else:
+        avg_cost = raw_avg_cost
+
+    logger.debug(
+        "Unassigned broker position discrepancy detected. Recovering to DB.",
+        symbol=symbol,
+        sec_type=sec_type,
+        exchange=exchange,
+        action=entry_action,
+        broker_qty=float(broker_qty),
+        db_net_qty=float(db_net_qty),
+        delta_qty=float(signed_surplus_qty),
+        avg_cost=float(avg_cost),
+    )
+
+    temp_id = await _get_next_recovery_temp_id(database_connection)
+    trade_group_id = f"UNASSIGNED_{symbol}_{account_id}"
+    now_iso = datetime.now(UTC).isoformat()
+
+    async with transaction(database_connection):
+        await database_connection.execute(
+            """
+            INSERT INTO orders (
+                order_id, perm_id, parent_id, trade_group_id, account_id,
+                bracket_role, symbol, sec_type, exchange, action, quantity,
+                order_type, target_price, tif, strategy_name, status, transmitted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                temp_id,
+                None,
+                None,
+                trade_group_id,
+                account_id,
+                "ENTRY",
+                symbol,
+                sec_type,
+                exchange,
+                entry_action,
+                int(surplus_abs_qty),
+                "MKT",
+                str(avg_cost),
+                "GTC",
+                None,
+                "Filled",
+                now_iso,
+            ),
+        )
+
+        exec_id = f"RECOVERED_POS_{symbol}_{abs(temp_id)}"
+        currency_str = (
+            pos.contract.currency
+            if hasattr(pos.contract, "currency") and pos.contract.currency
+            else "USD"
+        )
+        await database_connection.execute(
+            """
+            INSERT OR IGNORE INTO executions (exec_id, order_id, price, qty, commission, currency, executed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                exec_id,
+                temp_id,
+                str(avg_cost),
+                str(surplus_abs_qty),
+                "0.0",
+                currency_str,
+                now_iso,
+            ),
+        )
+
+    unassigned_coro = notifier.send_unassigned_position_recovered(
+        symbol=symbol,
+        quantity=signed_surplus_qty,
+        avg_cost=avg_cost,
+        account_id=account_id,
+    )
+    if asyncio.iscoroutine(unassigned_coro) or hasattr(unassigned_coro, "__await__"):
+        await unassigned_coro
+
+
 async def reconcile_broker_positions(
     database_connection: aiosqlite.Connection,
     interactive_brokers_session: IB,
@@ -764,12 +880,15 @@ async def reconcile_broker_positions(
     tws_completed_orders: dict[int, Trade] | None = None,
 ) -> None:
     """
-    Gleicht Live-Positionen vom IBKR Broker mit der lokalen SQLite-Datenbank in beide Richtungen ab.
+    Gleicht Live-Positionen vom IBKR Broker mit der lokalen SQLite-Datenbank signiert in beide Richtungen ab.
 
-    1. delta_qty > 0 (Broker > DB): Unassigned-Positionen werden als synthetische Entry-Orders erfasst.
-    2. delta_qty < 0 (DB > Broker): Bei extern geschlossenen Positionen (z. B. manuell im Broker)
-       werden verwaiste Child-Orders (SL, TP, EXIT) sofort storniert (Short-Schutz), eine
-       synthetische Exit-Order verbucht und bei verifiziertem TWS-Fill abgerechnet (sonst Pending-Flex).
+    Unterstützt reine Long-Positionen, reine Short-Positionen sowie neutralisierte Long+Short-Paare
+    auf demselben Symbol (Netting über delta_qty = broker_qty - db_net_qty):
+    1. Externes Defizit (Long geschlossen bei delta_qty < 0 oder Short geschlossen/Buy-In bei delta_qty > 0):
+       Storniert verwaiste Child-Orders ausschließlich der betroffenen Trade-Gruppen, bucht synthetische
+       EXIT-Orders und rechnet bei verifiziertem TWS-Fill ab (sonst Pending-Flex).
+    2. Unassigned Surplus (verbleibendes delta_qty != 0 beim Broker):
+       Erfasst unbekannte Long- oder Short-Positionen als synthetische ENTRY-Orders (BUY bzw. SELL).
     """
     raw_positions = interactive_brokers_session.positions()
     positions = list(raw_positions) if hasattr(raw_positions, "__iter__") else []
@@ -778,7 +897,7 @@ async def reconcile_broker_positions(
 
     db_positions = await _load_open_db_positions(database_connection)
 
-    broker_positions_map: dict[str, tuple[Decimal, Any]] = {}
+    broker_positions_map: dict[str, tuple[Decimal, Any, str, str]] = {}
     for pos in positions:
         broker_qty = Decimal(str(pos.position))
 
@@ -821,148 +940,77 @@ async def reconcile_broker_positions(
         else:
             symbol = root_symbol
 
-        broker_positions_map[symbol] = (broker_qty, pos)
+        broker_positions_map[symbol] = (broker_qty, pos, sec_type, exchange)
 
-        if broker_qty <= Decimal("0.0"):
-            continue
-
-        account_id = pos.account
-        raw_avg_cost = Decimal(str(pos.avgCost)).quantize(
-            Decimal("0.0001"), rounding=ROUND_HALF_UP
-        )
-        multiplier = get_contract_multiplier(symbol, sec_type=sec_type)
-        if sec_type == "FUT" and multiplier > Decimal("0.0"):
-            avg_cost = (raw_avg_cost / multiplier).quantize(
-                Decimal("0.0001"), rounding=ROUND_HALF_UP
-            )
-        else:
-            avg_cost = raw_avg_cost
-
+    all_symbols = sorted(set(broker_positions_map.keys()) | set(db_positions.keys()))
+    for symbol in all_symbols:
+        broker_entry = broker_positions_map.get(symbol)
+        broker_qty = broker_entry[0] if broker_entry is not None else Decimal("0.0")
         db_net_qty = db_positions.get(symbol, Decimal("0.0"))
-
-        if db_net_qty < Decimal("0.0"):
-            logger.critical(
-                "Corrupt negative net quantity detected in DB for position. "
-                "Refusing automatic recovery to prevent erroneous buying.",
-                symbol=symbol,
-                sec_type=sec_type,
-                db_net_qty=float(db_net_qty),
-                broker_qty=float(broker_qty),
-            )
-            continue
-
         delta_qty = broker_qty - db_net_qty
 
-        if delta_qty > Decimal("0.0"):
-            logger.debug(
-                "Unassigned broker position discrepancy detected. Recovering to DB.",
-                symbol=symbol,
-                sec_type=sec_type,
-                exchange=exchange,
-                broker_qty=float(broker_qty),
-                db_net_qty=float(db_net_qty),
-                delta_qty=float(delta_qty),
-                avg_cost=float(avg_cost),
-            )
-
-            # Nächste freie negative Sequenz-ID ermitteln
-            temp_id = await _get_next_recovery_temp_id(database_connection)
-            trade_group_id = f"UNASSIGNED_{symbol}_{account_id}"
-            now_iso = datetime.now(UTC).isoformat()
-
-            async with transaction(database_connection):
-                await database_connection.execute(
-                    """
-                    INSERT INTO orders (
-                        order_id, perm_id, parent_id, trade_group_id, account_id,
-                        bracket_role, symbol, sec_type, exchange, action, quantity,
-                        order_type, target_price, tif, strategy_name, status, transmitted_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        temp_id,
-                        None,
-                        None,
-                        trade_group_id,
-                        account_id,
-                        "ENTRY",
-                        symbol,
-                        sec_type,
-                        exchange,
-                        "BUY",
-                        int(delta_qty),
-                        "MKT",
-                        str(avg_cost),
-                        "GTC",
-                        None,
-                        "Filled",
-                        now_iso,
-                    ),
-                )
-
-                exec_id = f"RECOVERED_POS_{symbol}_{abs(temp_id)}"
-                currency_str = (
-                    pos.contract.currency
-                    if hasattr(pos.contract, "currency") and pos.contract.currency
-                    else "USD"
-                )
-                await database_connection.execute(
-                    """
-                    INSERT OR IGNORE INTO executions (exec_id, order_id, price, qty, commission, currency, executed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        exec_id,
-                        temp_id,
-                        str(avg_cost),
-                        str(delta_qty),
-                        "0.0",
-                        currency_str,
-                        now_iso,
-                    ),
-                )
-
-            unassigned_coro = notifier.send_unassigned_position_recovered(
-                symbol=symbol,
-                quantity=delta_qty,
-                avg_cost=avg_cost,
-                account_id=account_id,
-            )
-            if asyncio.iscoroutine(unassigned_coro) or hasattr(
-                unassigned_coro, "__await__"
-            ):
-                await unassigned_coro
-
-    # --- ZWEI-WEGE-RECONCILIATION: delta_qty < 0 (DB > Broker) ---
-    for db_symbol, db_net_qty in db_positions.items():
-        if db_net_qty <= Decimal("0.0"):
+        if delta_qty == Decimal("0.0"):
             continue
 
-        broker_entry = broker_positions_map.get(db_symbol)
-        broker_qty = broker_entry[0] if broker_entry else Decimal("0.0")
-        deficit_qty = db_net_qty - broker_qty
-
-        if deficit_qty <= Decimal("0.0"):
-            continue
+        remaining_delta = delta_qty
+        target_entry_action = "BUY" if delta_qty < Decimal("0.0") else "SELL"
+        deficit_qty = abs(delta_qty)
 
         try:
-            await _recover_broker_position_deficit(
+            closed_qty = await _recover_broker_position_deficit(
                 database_connection=database_connection,
                 interactive_brokers_session=interactive_brokers_session,
                 notifier=notifier,
                 trigger_settlement_callback=trigger_settlement_callback,
-                db_symbol=db_symbol,
+                db_symbol=symbol,
                 db_net_qty=db_net_qty,
                 broker_qty=broker_qty,
                 deficit_qty=deficit_qty,
+                target_entry_action=target_entry_action,
                 tws_completed_orders=tws_completed_orders,
             )
+            if delta_qty < Decimal("0.0"):
+                remaining_delta = delta_qty + closed_qty
+            else:
+                remaining_delta = delta_qty - closed_qty
         except Exception as deficit_error:
             logger.exception(
                 "Error recovering broker position deficit for symbol; continuing with remaining symbols",
-                symbol=db_symbol,
+                symbol=symbol,
                 deficit_qty=float(deficit_qty),
                 error=str(deficit_error),
+            )
+            continue
+
+        if remaining_delta != Decimal("0.0") and broker_entry is not None:
+            # Schutz gegen korrupten DB-Zustand: Negativer DB-Bestand ohne offenen Short-ENTRY
+            # (z. B. verwaiste EXIT-SELL-Execution ohne Parent-ENTRY) bei positivem Broker-Bestand
+            # darf niemals zu einer künstlichen BUY-Recovery führen.
+            if (
+                db_net_qty < Decimal("0.0")
+                and broker_qty > Decimal("0.0")
+                and closed_qty == Decimal("0.0")
+            ):
+                logger.critical(
+                    "Corrupt negative net quantity detected in DB without matching Short ENTRY. "
+                    "Refusing automatic recovery to prevent erroneous buying.",
+                    symbol=symbol,
+                    db_net_qty=float(db_net_qty),
+                    broker_qty=float(broker_qty),
+                )
+                continue
+
+            _, pos, sec_type, exchange = broker_entry
+            await _record_unassigned_position(
+                database_connection=database_connection,
+                notifier=notifier,
+                symbol=symbol,
+                sec_type=sec_type,
+                exchange=exchange,
+                pos=pos,
+                broker_qty=broker_qty,
+                db_net_qty=db_net_qty,
+                signed_surplus_qty=remaining_delta,
             )
 
 
@@ -1040,8 +1088,9 @@ async def _cancel_orphaned_child_orders(
     database_connection: aiosqlite.Connection,
     interactive_brokers_session: IB,
     db_symbol: str,
+    trade_group_ids: set[str] | None = None,
 ) -> int:
-    """Storniert alle offenen Child-Orders (SL, TP, EXIT) für ein Symbol bei TWS und in SQLite."""
+    """Storniert offene Child-Orders (SL, TP, EXIT) für betroffene Trade-Gruppen bei TWS und in SQLite."""
     query_active = """
         SELECT order_id, perm_id, trade_group_id, account_id, bracket_role, status
         FROM orders
@@ -1058,6 +1107,8 @@ async def _cancel_orphaned_child_orders(
         order_status = order_row["status"]
 
         if role not in ("SL", "TP", "EXIT"):
+            continue
+        if trade_group_ids is not None and trade_group_id not in trade_group_ids:
             continue
 
         if order_id > 0 and order_status in ("Submitted", "PreSubmitted"):
@@ -1100,21 +1151,10 @@ async def _recover_broker_position_deficit(
     db_net_qty: Decimal,
     broker_qty: Decimal,
     deficit_qty: Decimal,
+    target_entry_action: str = "BUY",
     tws_completed_orders: dict[int, Trade] | None = None,
-) -> None:
-    """Verarbeitet ein Broker-Positionsdefizit für ein einzelnes Symbol."""
-    logger.warning(
-        "Broker position deficit detected (position closed externally). Recovering to DB.",
-        symbol=db_symbol,
-        db_net_qty=float(db_net_qty),
-        broker_qty=float(broker_qty),
-        deficit_qty=float(deficit_qty),
-    )
-
-    cancelled_child_count = await _cancel_orphaned_child_orders(
-        database_connection, interactive_brokers_session, db_symbol
-    )
-
+) -> Decimal:
+    """Verarbeitet ein richtungsscharfes Broker-Positionsdefizit für ein Symbol und gibt die geschlossene Menge zurück."""
     query_entries = """
         SELECT o.order_id, o.trade_group_id, o.account_id, o.quantity, o.strategy_name,
                o.sec_type, o.exchange, o.action
@@ -1122,6 +1162,7 @@ async def _recover_broker_position_deficit(
         LEFT JOIN trades_settlement ts
             ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
         WHERE o.symbol = ? AND o.bracket_role = 'ENTRY' AND o.status = 'Filled'
+          AND o.action = ?
           AND ts.trade_group_id IS NULL
           AND NOT EXISTS (
               SELECT 1 FROM orders o_exit
@@ -1132,24 +1173,52 @@ async def _recover_broker_position_deficit(
           )
         ORDER BY o.order_id ASC
     """
-    remaining_deficit = deficit_qty
-    async with database_connection.execute(query_entries, (db_symbol,)) as cursor:
+    async with database_connection.execute(
+        query_entries, (db_symbol, target_entry_action)
+    ) as cursor:
         unsettled_entries = await cursor.fetchall()
 
+    if not unsettled_entries:
+        return Decimal("0.0")
+
+    logger.warning(
+        "Broker position deficit detected (position closed externally). Recovering to DB.",
+        symbol=db_symbol,
+        target_entry_action=target_entry_action,
+        db_net_qty=float(db_net_qty),
+        broker_qty=float(broker_qty),
+        deficit_qty=float(deficit_qty),
+    )
+
+    affected_entries: list[tuple[aiosqlite.Row, Decimal]] = []
+    remaining_deficit = deficit_qty
     for entry_match in unsettled_entries:
         if remaining_deficit <= Decimal("0.0"):
             break
+        entry_qty = Decimal(str(entry_match["quantity"]))
+        close_qty = min(remaining_deficit, entry_qty)
+        remaining_deficit -= close_qty
+        affected_entries.append((entry_match, close_qty))
 
+    affected_group_ids = {
+        str(entry_match["trade_group_id"]) for entry_match, _ in affected_entries
+    }
+    cancelled_child_count = await _cancel_orphaned_child_orders(
+        database_connection,
+        interactive_brokers_session,
+        db_symbol,
+        trade_group_ids=affected_group_ids,
+    )
+
+    total_closed_qty = Decimal("0.0")
+    for entry_match, close_qty in affected_entries:
+        total_closed_qty += close_qty
         trade_group_id = entry_match["trade_group_id"]
         account_id = entry_match["account_id"]
-        entry_qty = Decimal(str(entry_match["quantity"]))
         sec_type = entry_match["sec_type"]
         exchange = entry_match["exchange"]
         entry_action = entry_match["action"]
         strategy_name = entry_match["strategy_name"]
-
-        close_qty = min(remaining_deficit, entry_qty)
-        remaining_deficit -= close_qty
 
         resolution = await _resolve_external_exit_price(
             interactive_brokers_session,
@@ -1244,6 +1313,8 @@ async def _recover_broker_position_deficit(
         )
         if asyncio.iscoroutine(alert_coro) or hasattr(alert_coro, "__await__"):
             await alert_coro
+
+    return total_closed_qty
 
 
 def _resolve_vwap_from_fills(

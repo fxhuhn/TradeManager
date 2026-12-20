@@ -74,7 +74,7 @@ Aggregates and persists final trade results.
 | `avg_exit_price` | `REAL`/`TEXT` | `NOT NULL` | Calculated average VWAP exit price across execution parts (stored as stringified `Decimal`). |
 | `price_diff_slippage`| `REAL`/`TEXT` | `NOT NULL` | Difference between intended target price and executed price (stored as stringified `Decimal`). |
 | `total_commissions` | `REAL`/`TEXT` | `NOT NULL` | Sum of commissions from all linked executions (stored as stringified `Decimal`). |
-| `net_pnl` | `REAL`/`TEXT` | `NOT NULL` | Profit or Loss calculated as `(Exit Price - Entry Price) * Qty * Multiplier - Fees` (stored as stringified `Decimal`). |
+| `net_pnl` | `REAL`/`TEXT` | `NOT NULL` | Profit or Loss calculated directionally as `Direction * (Exit Price - Entry Price) * Qty * Multiplier - Fees` (`+1` Long, `-1` Short; stored as stringified `Decimal`). |
 | `settled_at` | `TIMESTAMP` | `DEFAULT CURRENT_TIMESTAMP` | Timestamp indicating when settlement calculations finalized. |
 
 * **Constraints**:
@@ -156,7 +156,8 @@ Daily files must follow the pattern `orders_YYYY_MM_DD.csv` and use UTF-8-sig en
 | `order_type` | `TEXT` | `IN ('LMT', 'STP', 'MKT', 'MOC')` | Execution trigger style (Limit, Stop, Market, Market-on-Close). |
 | `target_price` | `Decimal` | `Positive if LMT/STP`, `Empty if MKT/MOC` | Reference limit or trigger activation price boundary. |
 | `tif` | `TEXT` | `IN ('DAY', 'GTC', 'OPG')`, `Default: 'GTC'` | Order validity duration instruction (Time-In-Force). |
-| `strategy_name` | `TEXT` | `Optional` | Strategy system classification key name (e.g. 'Momentum', 'BounceBandit'). |
+| `strategy_name` | `TEXT` | `Optional` | Strategy system classification key name (e.g. 'Momentum', 'BounceBandit', 'IkarusFade'). |
+| `currency` | `TEXT` | `Optional`, empty or 3-letter ISO | Optional settlement/contract currency (e.g. 'USD', 'EUR'); empty defaults to USD (or EUR for `.DE`). |
 
 ### 2.2 Time Format Contract
 Datetime variables are formatted as **ISO-8601 strings with timezone offset**:
@@ -168,7 +169,7 @@ When a daily order CSV (`orders_YYYY_MM_DD.csv`) is detected:
 1. File is parsed, sized, and upserted into SQLite (`orders.status = 'Created'`), and group IDs are enqueued.
 2. Importer halts archiving until execution worker processes all groups (`await queue.join()`).
 3. If all orders in the batch are successfully processed without cancellation or error: file is moved to `archive/orders_YYYY_MM_DD.csv.bak`.
-4. If any order in the batch is marked `Cancelled` (e.g., reauthorization timed out at market close) or `Error`: file is moved to `archive/orders_YYYY_MM_DD.csv.err`. Standalone EXIT orders for trade groups already settled (e.g., externally liquidated) are gracefully skipped and do not cause `.err` archiving.
+4. If any order in the batch is marked `Cancelled` (e.g., reauthorization timed out at market close) or `Error`: file is moved to `archive/orders_YYYY_MM_DD.csv.err`. Standalone EXIT orders for trade groups already settled (e.g., externally liquidated) and individual short-locate/HTB rejections (Error 201) are gracefully excluded from `.err` archiving (remaining `.bak`).
 
 ---
 

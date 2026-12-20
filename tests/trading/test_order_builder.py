@@ -18,7 +18,7 @@ from app.trading.order_builder import (
     round_to_tick,
     symbols_match,
 )
-from app.trading.recovery import _has_live_position
+from app.trading.recovery import _get_live_net_position_qty
 from app.trading.worker import _get_live_position_quantity
 
 
@@ -169,8 +169,8 @@ def test_has_live_position_matches_dot_de_symbol() -> None:
     mock_ib = MagicMock()
     mock_ib.positions.return_value = [mock_position]
 
-    assert _has_live_position(mock_ib, "ACCOUNT_123", "SXRV.DE") is True
-    assert _has_live_position(mock_ib, "ACCOUNT_999", "SXRV.DE") is False
+    assert _get_live_net_position_qty(mock_ib, "ACCOUNT_123", "SXRV.DE") != Decimal("0")
+    assert _get_live_net_position_qty(mock_ib, "ACCOUNT_999", "SXRV.DE") == Decimal("0")
 
 
 def test_get_live_position_quantity_matches_future_local_symbol() -> None:
@@ -208,9 +208,9 @@ def test_has_live_position_matches_future_local_symbol() -> None:
     mock_ib = MagicMock()
     mock_ib.positions.return_value = [mock_position]
 
-    assert _has_live_position(mock_ib, "DU123456", "MNQU6") is True
-    assert _has_live_position(mock_ib, "DU123456", "MNQ") is True
-    assert _has_live_position(mock_ib, "DU123456", "ES") is False
+    assert _get_live_net_position_qty(mock_ib, "DU123456", "MNQU6") != Decimal("0")
+    assert _get_live_net_position_qty(mock_ib, "DU123456", "MNQ") != Decimal("0")
+    assert _get_live_net_position_qty(mock_ib, "DU123456", "ES") == Decimal("0")
 
 
 @pytest.mark.parametrize(

@@ -6,11 +6,65 @@ Ordnet TWS-Fehlermeldungen und Informationscodes in strukturierte Klassen ein
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from enum import Enum, auto
 from typing import Any
 from zoneinfo import ZoneInfo
+
+_SHORT_LOCATE_REJECTED_ORDER_IDS: set[int] = set()
+_MAX_TRACKED_SHORT_LOCATE_IDS = 5000
+
+
+def register_short_locate_rejection(order_id: int) -> None:
+    """Registriert eine wegen fehlender Short-Verfügbarkeit (Error 201/HTB) abgelehnte Order-ID."""
+    if order_id == 0:
+        return
+    if len(_SHORT_LOCATE_REJECTED_ORDER_IDS) >= _MAX_TRACKED_SHORT_LOCATE_IDS:
+        _SHORT_LOCATE_REJECTED_ORDER_IDS.clear()
+    _SHORT_LOCATE_REJECTED_ORDER_IDS.add(order_id)
+
+
+def consume_short_locate_rejections(order_ids: Iterable[int]) -> set[int]:
+    """Entnimmt und liefert alle als Short-Locate-Rejection registrierten Order-IDs aus der Menge."""
+    matched: set[int] = set()
+    for order_id in order_ids:
+        if order_id in _SHORT_LOCATE_REJECTED_ORDER_IDS:
+            _SHORT_LOCATE_REJECTED_ORDER_IDS.discard(order_id)
+            matched.add(order_id)
+    return matched
+
+
+def is_short_locate_error(error_code: int, error_message: str) -> bool:
+    """Prüft, ob ein TWS-Fehler auf fehlende Short-Verfügbarkeit / Locate / HTB hinweist.
+
+    Erkennt typische IBKR Error-201-Ablehnungen für Leerverkäufe (z. B.
+    'This security is not available for short sale', 'No shares available to short',
+    'Hard to borrow', 'locate', 'not shortable').
+    """
+    if not error_message:
+        return False
+
+    clean_message = re.sub(
+        r"[ \t]+", " ", re.sub(r"(?i)<br\s*/?>", " ", error_message)
+    ).strip()
+    reason_upper = clean_message.upper()
+
+    short_patterns = (
+        "NOT AVAILABLE FOR SHORT",
+        "NO SHARES AVAILABLE",
+        "NOT SHORTABLE",
+        "HARD TO BORROW",
+        "SHORT SALE",
+        "SHORTING IS NOT ALLOWED",
+        "SHORT LOCATE",
+        "UNABLE TO LOCATE",
+        "LOCATE SHARES",
+    )
+    if any(pattern in reason_upper for pattern in short_patterns):
+        return True
+
+    return error_code == 201 and "SHORT" in reason_upper and "BORROW" in reason_upper
 
 
 class ErrorClass(Enum):
@@ -93,6 +147,7 @@ def is_reauthorization_error(error_code: int, error_message: str) -> bool:
 
     Erkennt Fehlercode 201 sowie Textbausteine wie 'LOGIN TO CLIENT PORTAL',
     'VERIFY USING THE TOKEN', 'VERIFICATION PROCESS' oder 'TOKEN' in Kombination mit 'VERIFY'.
+    Schließt Short-Locate-/HTB-Ablehnungen (Error 201) strikt aus.
 
     Args:
         error_code: Der numerische TWS-Fehlercode.
@@ -101,6 +156,9 @@ def is_reauthorization_error(error_code: int, error_message: str) -> bool:
     Returns:
         True, wenn eine Reautorisierung/Token-Bestätigung gefordert wird, sonst False.
     """
+    if is_short_locate_error(error_code, error_message):
+        return False
+
     clean_message = re.sub(
         r"[ \t]+", " ", re.sub(r"(?i)<br\s*/?>", " ", error_message)
     ).strip()
@@ -117,7 +175,9 @@ def is_reauthorization_error(error_code: int, error_message: str) -> bool:
     if error_code == 201 and (
         "TOKEN" in reason_upper
         or "PORTAL" in reason_upper
-        or "SECURITY" in reason_upper
+        or "SECURITY DEVICE" in reason_upper
+        or "SECURITY CODE" in reason_upper
+        or "SECURITY QUESTION" in reason_upper
     ):
         return True
 

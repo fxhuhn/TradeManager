@@ -67,6 +67,7 @@ class LegRow:
     target_price: Decimal | None  # Pflicht bei LMT und STP, sonst leer
     tif: str  # DAY, GTC (Standard: GTC)
     strategy_name: str
+    currency: str = ""  # Optional (z. B. USD, EUR); leer = Default-Auflösung
 
 
 @dataclass(frozen=True)

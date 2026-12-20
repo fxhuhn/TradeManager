@@ -36,7 +36,9 @@ from app.trading.error_codes import (
     is_pre_market_hold_notice,
     is_read_only_error,
     is_reauthorization_error,
+    is_short_locate_error,
     is_trade_pre_market_held,
+    register_short_locate_rejection,
 )
 from app.trading.order_builder import (
     build_order,
@@ -748,6 +750,7 @@ def _resolve_captured_tws_error(
             if (
                 is_read_only_error(code, message)
                 or is_reauthorization_error(code, message)
+                or is_short_locate_error(code, message)
                 or code != 0
             ):
                 return code, message
@@ -773,8 +776,10 @@ async def _run_whatif_with_error_capture(
         request_id: int, error_code: int, error_string: str, _contract: Any = None
     ) -> None:
         captured_errors.append((request_id, error_code, error_string))
-        if is_read_only_error(error_code, error_string) or is_reauthorization_error(
-            error_code, error_string
+        if (
+            is_read_only_error(error_code, error_string)
+            or is_reauthorization_error(error_code, error_string)
+            or is_short_locate_error(error_code, error_string)
         ):
             error_event.set()
 
@@ -903,6 +908,33 @@ async def _handle_whatif_simulation_failure(
             symbol=entry_order.symbol,
             bracket_role=entry_order.bracket_role,
             is_fatal=True,
+        )
+        return False, entry_order, None
+
+    if is_short_locate_error(specific_error_code, specific_error_msg):
+        clean_error_msg = _clean_tws_error_message(specific_error_msg)
+        formatted_reason = f"Short-Locate / HTB abgelehnt. Details: {clean_error_msg}"
+        logger.warning(
+            "What-If simulation rejected: short locate / hard-to-borrow unavailable",
+            symbol=entry_order.symbol,
+            order_id=entry_order.order_id,
+            error=clean_error_msg,
+            code=specific_error_code or 201,
+        )
+        entry_order = dataclasses.replace(entry_order, status="Error")
+        async with transaction(db):
+            await db.execute(
+                "UPDATE orders SET status = 'Error' WHERE order_id = ?",
+                (entry_order.order_id,),
+            )
+        register_short_locate_rejection(entry_order.order_id)
+        await notifier.send_order_failed(
+            order_id=entry_order.order_id,
+            tws_code=specific_error_code or 201,
+            reason=formatted_reason,
+            symbol=entry_order.symbol,
+            bracket_role=entry_order.bracket_role,
+            is_fatal=False,
         )
         return False, entry_order, None
 
@@ -1847,6 +1879,10 @@ async def _handle_order_rejection(
             ib_order=ib_order,
         )
 
+    is_short_reject = is_short_locate_error(tws_code, clean_error_msg)
+    if is_short_reject:
+        register_short_locate_rejection(tws_order_id)
+
     async with transaction(db):
         await db.execute(
             "UPDATE orders SET status = 'Error' WHERE order_id = ?",
@@ -1856,6 +1892,10 @@ async def _handle_order_rejection(
     formatted_reason, code, is_fatal = _classify_rejection_reason(
         tws_code, clean_error_msg
     )
+    if is_short_reject:
+        formatted_reason = f"Short-Locate / HTB abgelehnt. Details: {clean_error_msg}"
+        code = 201 if code == 0 else code
+        is_fatal = False
 
     await notifier.send_order_failed(
         order_id=tws_order_id,
@@ -1868,22 +1908,129 @@ async def _handle_order_rejection(
     return False
 
 
+def _calculate_netting_exit_quantity(
+    child_action: str,
+    group_open_quantity: Decimal,
+    db_net_quantity: Decimal,
+    live_position: Decimal,
+) -> Decimal:
+    """Berechnet die zulässige Exit-Menge unter Berücksichtigung von Long+Short-Netting.
+
+    Pure Function: Erlaubt das Schließen einer Trade-Gruppe auch dann, wenn eine parallele
+    Gegenstrategie die Broker-Netto-Position neutralisiert (z. B. +10 Long und -10 Short = 0),
+    kürzt oder storniert aber zuverlässig bei einem echten externen Positionsdefizit.
+    """
+    if group_open_quantity <= Decimal("0.0"):
+        return Decimal("0.0")
+
+    if child_action.strip().upper() == "SELL":
+        external_deficit = max(Decimal("0.0"), db_net_quantity - live_position)
+    else:
+        external_deficit = max(Decimal("0.0"), live_position - db_net_quantity)
+
+    return max(Decimal("0.0"), group_open_quantity - external_deficit)
+
+
+async def _load_symbol_exit_sizing_state(
+    db: aiosqlite.Connection,
+    account_id: str,
+    symbol: str,
+    trade_group_id: str,
+) -> tuple[Decimal | None, Decimal]:
+    """Ermittelt (group_open_qty, db_net_qty) für offene Trade-Gruppen eines Symbols aus SQLite."""
+    target_norm = normalize_symbol(symbol)
+    query = """
+        SELECT
+            o.trade_group_id,
+            o.symbol,
+            o.action,
+            o.quantity,
+            COALESCE((
+                SELECT SUM(CAST(e.qty AS REAL))
+                FROM executions e
+                WHERE e.order_id = o.order_id
+            ), 0.0) AS entry_filled_qty,
+            COALESCE((
+                SELECT SUM(CAST(e_ex.qty AS REAL))
+                FROM executions e_ex
+                JOIN orders o_ex ON e_ex.order_id = o_ex.order_id
+                WHERE o_ex.account_id = o.account_id
+                  AND o_ex.trade_group_id = o.trade_group_id
+                  AND o_ex.bracket_role IN ('SL', 'TP', 'EXIT')
+            ), 0.0) AS exit_filled_qty
+        FROM orders o
+        LEFT JOIN trades_settlement ts
+            ON o.account_id = ts.account_id AND o.trade_group_id = ts.trade_group_id
+        WHERE o.account_id = ?
+          AND o.bracket_role = 'ENTRY'
+          AND o.status = 'Filled'
+          AND ts.trade_group_id IS NULL
+    """
+    group_open_qty: Decimal | None = None
+    db_net_qty = Decimal("0.0")
+
+    async with db.execute(query, (account_id,)) as cursor:
+        async for row in cursor:
+            row_symbol = str(row["symbol"] or "")
+            if not symbols_match(row_symbol, target_norm):
+                continue
+
+            entry_exec_qty = Decimal(str(row["entry_filled_qty"] or "0.0"))
+            order_qty = Decimal(str(row["quantity"] or "0.0"))
+            effective_entry_qty = (
+                entry_exec_qty if entry_exec_qty > Decimal("0.0") else order_qty
+            )
+            exit_exec_qty = Decimal(str(row["exit_filled_qty"] or "0.0"))
+            open_qty = max(Decimal("0.0"), effective_entry_qty - exit_exec_qty)
+
+            signed_open = (
+                open_qty if str(row["action"]).strip().upper() == "BUY" else -open_qty
+            )
+            db_net_qty += signed_open
+
+            if str(row["trade_group_id"]) == trade_group_id:
+                group_open_qty = open_qty
+
+    return group_open_qty, db_net_qty
+
+
 async def _adjust_exit_order_quantity(
     db: aiosqlite.Connection,
     interactive_brokers: IB,
     child: OrderRow,
     notifier: TelegramNotifier,
 ) -> tuple[bool, OrderRow]:
-    """Gleicht Depotbestand ab und passt die Order-Menge an oder storniert sie."""
+    """Gleicht Depotbestand (inkl. Long+Short-Netting) ab und passt die Order-Menge an oder storniert sie."""
     live_position = _get_live_position_quantity(
         interactive_brokers, child.account_id, child.symbol
     )
 
-    available_quantity = (
-        max(Decimal("0.0"), live_position)
-        if child.action == "SELL"
-        else max(Decimal("0.0"), -live_position)
-    )
+    group_open_qty: Decimal | None = None
+    db_net_qty = Decimal("0.0")
+    try:
+        group_open_qty, db_net_qty = await _load_symbol_exit_sizing_state(
+            db, child.account_id, child.symbol, child.trade_group_id
+        )
+    except Exception as state_error:
+        logger.debug(
+            "Fallback to direct live_position exit sizing check",
+            trade_group_id=child.trade_group_id,
+            error=str(state_error),
+        )
+
+    if group_open_qty is not None:
+        available_quantity = _calculate_netting_exit_quantity(
+            child_action=child.action,
+            group_open_quantity=group_open_qty,
+            db_net_quantity=db_net_qty,
+            live_position=live_position,
+        )
+    else:
+        available_quantity = (
+            max(Decimal("0.0"), live_position)
+            if child.action == "SELL"
+            else max(Decimal("0.0"), -live_position)
+        )
 
     if available_quantity <= Decimal("0.0"):
         await _cancel_empty_exit_order(db, child, live_position, notifier)

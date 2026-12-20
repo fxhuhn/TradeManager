@@ -718,9 +718,9 @@ async def test_save_missing_executions_with_fills_and_db_errors(db) -> None:
 async def test_reconcile_orders_created_status_and_has_live_position(db) -> None:
     """Verifies _reconcile_orders handles Created orders and _has_live_position matches symbol & account."""
     from app.core.models import OrderRow
-    from app.trading.recovery import _has_live_position, _reconcile_orders
+    from app.trading.recovery import _get_live_net_position_qty, _reconcile_orders
 
-    # 1. Test _has_live_position
+    # 1. Test _get_live_net_position_qty
     pos_match = MagicMock()
     pos_match.account = "A1"
     pos_match.contract.symbol = "AAPL.DE"
@@ -728,8 +728,8 @@ async def test_reconcile_orders_created_status_and_has_live_position(db) -> None
 
     mock_ib = MagicMock()
     mock_ib.positions.return_value = [pos_match]
-    assert _has_live_position(mock_ib, "A1", "AAPL") is True
-    assert _has_live_position(mock_ib, "A1", "MSFT") is False
+    assert _get_live_net_position_qty(mock_ib, "A1", "AAPL") == Decimal("10.0")
+    assert _get_live_net_position_qty(mock_ib, "A1", "MSFT") == Decimal("0.0")
 
     # 2. Test _reconcile_orders with Created order (triggers lines 175-176)
     order_created = OrderRow(

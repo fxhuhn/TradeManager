@@ -113,6 +113,12 @@ def _validate_leg_attributes(legs: list[LegRow]) -> tuple[bool, str]:
                     f"target_price ist fuer order_type='{leg.order_type}' zwingend erforderlich",
                 )
 
+        if leg.currency and (len(leg.currency) != 3 or not leg.currency.isalpha()):
+            return (
+                False,
+                f"Ungueltige Waehrung (currency): '{leg.currency}' (erwartet leer oder 3-stelliger ISO-Code)",
+            )
+
     return True, ""
 
 
@@ -155,6 +161,7 @@ def load_csv(csv_path: Path) -> dict[str, list[LegRow]]:
                         target_price=target_price,
                         tif=row.get("tif", "GTC").strip().upper(),
                         strategy_name=row.get("strategy_name", "").strip(),
+                        currency=(row.get("currency") or "").strip().upper(),
                     )
 
                     grouped_legs.setdefault(leg.trade_group_id, []).append(leg)

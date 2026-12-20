@@ -166,6 +166,7 @@ def match_flex_trades(
 
         # Stufe 2: Exakte Order-/PermID-Zuordnung (vor jeder Heuristik)
         matched_context = _find_owner_context_by_order_id(trade, historical_trades)
+        matched_by_order_id = matched_context is not None
         if matched_context is not None and matched_context.is_settled:
             actions.append(
                 FlexTradeReconciliationAction(
@@ -249,11 +250,24 @@ def match_flex_trades(
                     )
                 )
             else:
-                # Invariante 1: Broker-Holding Guard (kontrattscharf, Long & Short)
+                # Invariante 1: Broker-Holding Guard nur für heuristische Matches (Stufe 4)
+                # und richtungsbezogen (Same-Day-Re-Entry via Stufe 2 oder offene Gegenrichtung blockieren nicht).
                 norm_sym = normalize_symbol(trade.symbol)
-                if broker_positions is not None and abs(
+                broker_qty = (
                     broker_positions.get(norm_sym, Decimal("0.0"))
-                ) > Decimal("0.0"):
+                    if broker_positions is not None
+                    else Decimal("0.0")
+                )
+                has_same_direction_holding = (
+                    (broker_qty > Decimal("0.0"))
+                    if matched_context.action.upper() == "BUY"
+                    else (broker_qty < Decimal("0.0"))
+                )
+                if (
+                    not matched_by_order_id
+                    and broker_positions is not None
+                    and has_same_direction_holding
+                ):
                     actions.append(
                         FlexTradeReconciliationAction(
                             trade=trade,
