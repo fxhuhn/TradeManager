@@ -57,6 +57,7 @@ whenever a task involves one of the domains below:
 | Database & Persistence Management   | `sqlite-persistence`                                               |
 | Code Refactoring & Transformation   | `python-craftsman` / `python-tester` / `python-auditor` (workflow: `/refactor`) |
 | Dead Code & Deprecation Audit       | `python-auditor` / `python-security` (workflow: `/audit-dead-code`) |
+| Read-Only Housekeeping & Backlog Triage | `python-housekeeping-review`                                    |
 | Comprehensive Code Review & Gates   | `python-craftsman` (workflow: `/craft`)                            |
 
 ### Step 3 — Analysis & Implementation
