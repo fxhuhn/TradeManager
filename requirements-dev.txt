@@ -4,3 +4,10 @@
 pytest>=9.1.1
 pytest-asyncio>=1.4.0
 pytest-cov>=7.1.0
+
+# Linting, Typprüfung, Dead-Code & Security (Quality Gates)
+ruff>=0.16.10
+mypy>=2.4.0
+vulture>=2.16
+bandit>=1.9.4
+pip-audit>=2.10.1
