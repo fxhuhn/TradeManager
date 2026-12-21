@@ -19,6 +19,7 @@ import structlog
 from ib_async import IB
 
 from app.core.config import Config
+from app.core.market_hours import NEW_YORK_TIMEZONE
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.recovery import run_recovery
 
@@ -141,7 +142,7 @@ async def check_dead_orders(
     Prüft, ob Orders im Status 'Submitted' hängen, deren Übermittlungszeitpunkt
     länger als `threshold_minutes` zurückliegt, unter Berücksichtigung der US-Handelszeiten.
     """
-    new_york_timezone = ZoneInfo("America/New_York")
+    new_york_timezone = NEW_YORK_TIMEZONE
     if current_time is None:
         current_time_new_york = datetime.now(new_york_timezone)
     elif current_time.tzinfo is None:

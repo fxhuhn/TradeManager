@@ -10,7 +10,12 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from enum import Enum, auto
 from typing import Any
-from zoneinfo import ZoneInfo
+
+from app.core.market_hours import (
+    BERLIN_TIMEZONE,
+    get_market_timezone,
+    localize_market_time,
+)
 
 _SHORT_LOCATE_REJECTED_ORDER_IDS: set[int] = set()
 _MAX_TRACKED_SHORT_LOCATE_IDS = 5000
@@ -255,24 +260,9 @@ def is_market_closed_for_symbol(
     Returns:
         True, wenn der aktuelle Zeitpunkt gleich oder nach dem regulären Marktschluss liegt.
     """
-    symbol_upper = symbol.upper()
-    if symbol_upper.endswith(".DE"):
-        berlin_tz = ZoneInfo("Europe/Berlin")
-        if current_time is None:
-            now_berlin = datetime.now(berlin_tz)
-        elif current_time.tzinfo is None:
-            now_berlin = current_time.replace(tzinfo=berlin_tz)
-        else:
-            now_berlin = current_time.astimezone(berlin_tz)
-        market_close = now_berlin.replace(hour=17, minute=30, second=0, microsecond=0)
-        return now_berlin >= market_close
+    now_local = localize_market_time(symbol, current_time)
+    if get_market_timezone(symbol) == BERLIN_TIMEZONE:
+        market_close = now_local.replace(hour=17, minute=30, second=0, microsecond=0)
     else:
-        ny_tz = ZoneInfo("America/New_York")
-        if current_time is None:
-            now_ny = datetime.now(ny_tz)
-        elif current_time.tzinfo is None:
-            now_ny = current_time.replace(tzinfo=ny_tz)
-        else:
-            now_ny = current_time.astimezone(ny_tz)
-        market_close = now_ny.replace(hour=16, minute=0, second=0, microsecond=0)
-        return now_ny >= market_close
+        market_close = now_local.replace(hour=16, minute=0, second=0, microsecond=0)
+    return now_local >= market_close

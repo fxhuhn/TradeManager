@@ -13,7 +13,6 @@ import socket
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import aiosqlite
 
@@ -28,6 +27,7 @@ from ib_async import IB
 from app.core.config import Config, load_config
 from app.core.db import get_db, run_db_backup, run_migrations, verify_db_integrity
 from app.core.logging_setup import TAG_RECONNECT, configure_logging
+from app.core.market_hours import BERLIN_TIMEZONE
 from app.services.alert_watcher import alert_watcher, order_status_sync_loop
 from app.services.container_manager import (
     ContainerStatusReport,
@@ -55,7 +55,6 @@ MAINTENANCE_WINDOW_WEEKDAY: int = (
 )
 MAINTENANCE_WINDOW_HOUR: int = 12
 MAINTENANCE_WINDOW_DURATION_MINUTES: int = 5
-BERLIN_TIMEZONE: ZoneInfo = ZoneInfo("Europe/Berlin")
 WAN_WATCHDOG_START_MINUTES: int = 6 * 60 + 30  # 06:30 Europe/Berlin
 WAN_WATCHDOG_END_MINUTES: int = 22 * 60 + 30  # 22:30 Europe/Berlin
 

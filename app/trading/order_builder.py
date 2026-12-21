@@ -22,6 +22,11 @@ from ib_async import (
     TimeCondition,
 )
 
+from app.core.market_hours import (
+    BERLIN_TIMEZONE,
+    get_market_timezone,
+    localize_market_time,
+)
 from app.core.models import OrderRow
 
 logger = structlog.get_logger()
@@ -657,24 +662,16 @@ def _calculate_loc_gtd_cutoff_datetime(
     Returns:
         Ein Tupel aus (now_in_target_tz, cutoff_datetime, timezone_name).
     """
-    symbol_upper = symbol.strip().upper()
-    if symbol_upper.endswith(".DE"):
-        target_timezone = ZoneInfo("Europe/Berlin")
+    if get_market_timezone(symbol) == BERLIN_TIMEZONE:
         cutoff_hour = _XETRA_GTD_CUTOFF_HOUR
         cutoff_minute = _XETRA_GTD_CUTOFF_MINUTE
         timezone_name = "Europe/Berlin"
     else:
-        target_timezone = ZoneInfo("America/New_York")
         cutoff_hour = _US_GTD_CUTOFF_HOUR
         cutoff_minute = _US_GTD_CUTOFF_MINUTE
         timezone_name = "US/Eastern"
 
-    if reference_time is None:
-        now_in_target_tz = datetime.now(target_timezone)
-    elif reference_time.tzinfo is None:
-        now_in_target_tz = reference_time.replace(tzinfo=target_timezone)
-    else:
-        now_in_target_tz = reference_time.astimezone(target_timezone)
+    now_in_target_tz = localize_market_time(symbol, reference_time)
 
     cutoff_datetime = now_in_target_tz.replace(
         hour=cutoff_hour,

@@ -18,7 +18,6 @@ from collections.abc import Awaitable, Callable, Coroutine
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, TypedDict
-from zoneinfo import ZoneInfo
 
 import aiosqlite
 import structlog
@@ -26,6 +25,11 @@ from ib_async import IB, BarData, CommissionReport, Fill, Trade
 
 from app.core.config import Config
 from app.core.db import transaction
+from app.core.market_hours import (
+    BERLIN_TIMEZONE,
+    get_market_timezone,
+    localize_market_time,
+)
 from app.core.models import parse_positive_decimal
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.error_codes import (
@@ -1923,48 +1927,31 @@ class TwsCallbacksManager:
             )
 
     @staticmethod
-    def _get_localized_time(
-        target_zone: ZoneInfo, current_time: datetime | None = None
-    ) -> datetime:
-        """Konvertiert oder ermittelt die aktuelle Zeit in der angegebenen Zeitzone."""
-        if current_time and current_time.tzinfo:
-            return current_time.astimezone(target_zone)
-        if current_time:
-            return current_time.replace(tzinfo=target_zone)
-        return datetime.now(target_zone)
-
-    @staticmethod
     def _is_near_or_after_market_close(
         symbol: str | None, current_time: datetime | None = None
     ) -> bool:
         """Überprüft, ob der aktuelle Zeitpunkt nahe oder nach dem regulären Marktschluss liegt."""
-        if symbol and symbol.upper().endswith(".DE"):
+        target_timezone = get_market_timezone(symbol)
+        reference_time = (
+            current_time if current_time is not None else datetime.now(target_timezone)
+        )
+        now_local = localize_market_time(symbol, reference_time)
+        if target_timezone == BERLIN_TIMEZONE:
             # Deutscher Markt (Xetra) schließt um 17:30 Uhr Berlin-Zeit (Cutoff 17:15)
-            now_berlin = TwsCallbacksManager._get_localized_time(
-                ZoneInfo("Europe/Berlin"), current_time
-            )
-            market_close = now_berlin.replace(
+            market_close = now_local.replace(
                 hour=17, minute=15, second=0, microsecond=0
             )
-            return now_berlin >= market_close
-
-        # US-Markt (NASDAQ/NYSE) schließt um 16:00 Uhr New York-Zeit (Cutoff 15:45)
-        now_ny = TwsCallbacksManager._get_localized_time(
-            ZoneInfo("America/New_York"), current_time
-        )
-        market_close = now_ny.replace(hour=15, minute=45, second=0, microsecond=0)
-        return now_ny >= market_close
+        else:
+            # US-Markt (NASDAQ/NYSE) schließt um 16:00 Uhr New York-Zeit (Cutoff 15:45)
+            market_close = now_local.replace(
+                hour=15, minute=45, second=0, microsecond=0
+            )
+        return now_local >= market_close
 
     @staticmethod
     def _is_bar_from_today(bar_date: object, symbol: str) -> bool:
         """Überprüft, ob das Datum des Bars dem heutigen Handelstag entspricht."""
-        symbol_upper = symbol.upper()
-        tz = (
-            ZoneInfo("Europe/Berlin")
-            if symbol_upper.endswith(".DE")
-            else ZoneInfo("America/New_York")
-        )
-        today = datetime.now(tz).date()
+        today = datetime.now(get_market_timezone(symbol)).date()
 
         if hasattr(bar_date, "date") and callable(bar_date.date):
             return bool(bar_date.date() == today)
