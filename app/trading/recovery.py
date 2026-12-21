@@ -44,6 +44,34 @@ class ExternalExitResolution:
     has_verified_fill: bool
 
 
+@dataclass(frozen=True)
+class _OrderRecoveryContext:
+    """Interner Kontext für die Wiederherstellung ausstehender Orders in einer Recovery-Runde."""
+
+    database_connection: aiosqlite.Connection
+    interactive_brokers_session: IB
+    notifier: TelegramNotifier
+    trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]]
+    local_orders: list[OrderRow]
+    tws_active_orders: dict[int, Trade]
+    tws_completed_orders: dict[int, Trade]
+    groups_to_requeue: set[str] | None = None
+    now_utc: datetime | None = None
+    max_retries: int = 3
+
+
+@dataclass(frozen=True)
+class _PositionDeficitDetails:
+    """Interner Parameter-Container für ein richtungsscharfes Broker-Positionsdefizit."""
+
+    db_symbol: str
+    db_net_qty: Decimal
+    broker_qty: Decimal
+    deficit_qty: Decimal
+    target_entry_action: str = "BUY"
+    tws_completed_orders: dict[int, Trade] | None = None
+
+
 def should_requeue_unconfirmed_order(
     order_status: str,
     perm_id: int | None,
@@ -243,6 +271,18 @@ async def _reconcile_orders(
     """Gleicht die ausstehenden lokalen Orders ab und gibt neu einzureihende Trade-Gruppen zurück."""
     groups_to_requeue: set[str] = set()
     now_utc = datetime.now(UTC)
+    recovery_context = _OrderRecoveryContext(
+        database_connection=database_connection,
+        interactive_brokers_session=interactive_brokers_session,
+        notifier=notifier,
+        trigger_settlement_callback=trigger_settlement_callback,
+        local_orders=local_orders,
+        tws_active_orders=tws_active_orders,
+        tws_completed_orders=tws_completed_orders,
+        groups_to_requeue=groups_to_requeue,
+        now_utc=now_utc,
+        max_retries=max_retries,
+    )
 
     for order in local_orders:
         order_id = order.order_id
@@ -260,30 +300,13 @@ async def _reconcile_orders(
                 groups_to_requeue.add(order.trade_group_id)
             continue
 
-        tws_active = tws_active_orders.get(order_id)
-        tws_completed = tws_completed_orders.get(order_id)
-
         if order.status in ("PreSubmitted", "Submitted"):
-            await _recover_submitted_order(
-                database_connection=database_connection,
-                order=order,
-                tws_active=tws_active,
-                tws_completed=tws_completed,
-                local_orders=local_orders,
-                tws_active_orders=tws_active_orders,
-                tws_completed_orders=tws_completed_orders,
-                interactive_brokers_session=interactive_brokers_session,
-                notifier=notifier,
-                trigger_settlement_callback=trigger_settlement_callback,
-                groups_to_requeue=groups_to_requeue,
-                now_utc=now_utc,
-                max_retries=max_retries,
-            )
+            await _recover_submitted_order(recovery_context, order)
         elif order.status == "Created":
             await _recover_created_order(
                 database_connection=database_connection,
                 order=order,
-                tws_active=tws_active,
+                tws_active=tws_active_orders.get(order_id),
                 groups_to_requeue=groups_to_requeue,
             )
     return groups_to_requeue
@@ -357,45 +380,37 @@ async def _handle_unconfirmed_missing_order(
 
 
 async def _recover_submitted_order(
-    database_connection: aiosqlite.Connection,
+    context: _OrderRecoveryContext,
     order: OrderRow,
-    tws_active: Trade | None,
-    tws_completed: Trade | None,
-    local_orders: list[OrderRow],
-    tws_active_orders: dict[int, Trade],
-    tws_completed_orders: dict[int, Trade],
-    interactive_brokers_session: IB,
-    notifier: TelegramNotifier,
-    trigger_settlement_callback: Callable[[str, str], Coroutine[Any, Any, None]],
-    groups_to_requeue: set[str] | None = None,
-    now_utc: datetime | None = None,
-    max_retries: int = 3,
 ) -> None:
     """Gleicht den Zustand einer lokalen Submitted/PreSubmitted Order mit TWS ab."""
+    tws_active = context.tws_active_orders.get(order.order_id)
+    tws_completed = context.tws_completed_orders.get(order.order_id)
+
     if tws_active:
-        await _sync_active_order_status(database_connection, order, tws_active)
+        await _sync_active_order_status(context.database_connection, order, tws_active)
         return
 
     if tws_completed and tws_completed.orderStatus.status == "Filled":
         await _handle_filled_during_downtime(
-            database_connection,
+            context.database_connection,
             order,
             tws_completed,
-            interactive_brokers_session,
-            notifier,
-            trigger_settlement_callback,
+            context.interactive_brokers_session,
+            context.notifier,
+            context.trigger_settlement_callback,
         )
         return
 
     if order.bracket_role == "ENTRY":
         was_recovered = await _try_recover_indirect_entry_fill(
-            database_connection,
+            context.database_connection,
             order,
-            local_orders,
-            tws_active_orders,
-            tws_completed_orders,
-            interactive_brokers_session,
-            notifier,
+            context.local_orders,
+            context.tws_active_orders,
+            context.tws_completed_orders,
+            context.interactive_brokers_session,
+            context.notifier,
         )
         if was_recovered:
             return
@@ -403,19 +418,21 @@ async def _recover_submitted_order(
     if (
         order.status == "Submitted"
         and (order.perm_id is None or order.perm_id == 0)
-        and groups_to_requeue is not None
+        and context.groups_to_requeue is not None
     ):
         await _handle_unconfirmed_missing_order(
-            database_connection=database_connection,
+            database_connection=context.database_connection,
             order=order,
-            notifier=notifier,
-            groups_to_requeue=groups_to_requeue,
-            now_utc=now_utc if now_utc is not None else datetime.now(UTC),
-            max_retries=max_retries,
+            notifier=context.notifier,
+            groups_to_requeue=context.groups_to_requeue,
+            now_utc=(
+                context.now_utc if context.now_utc is not None else datetime.now(UTC)
+            ),
+            max_retries=context.max_retries,
         )
         return
 
-    await _cancel_ghost_order(database_connection, order, notifier)
+    await _cancel_ghost_order(context.database_connection, order, context.notifier)
 
 
 async def _sync_active_order_status(
@@ -962,12 +979,14 @@ async def reconcile_broker_positions(
                 interactive_brokers_session=interactive_brokers_session,
                 notifier=notifier,
                 trigger_settlement_callback=trigger_settlement_callback,
-                db_symbol=symbol,
-                db_net_qty=db_net_qty,
-                broker_qty=broker_qty,
-                deficit_qty=deficit_qty,
-                target_entry_action=target_entry_action,
-                tws_completed_orders=tws_completed_orders,
+                deficit=_PositionDeficitDetails(
+                    db_symbol=symbol,
+                    db_net_qty=db_net_qty,
+                    broker_qty=broker_qty,
+                    deficit_qty=deficit_qty,
+                    target_entry_action=target_entry_action,
+                    tws_completed_orders=tws_completed_orders,
+                ),
             )
             if delta_qty < Decimal("0.0"):
                 remaining_delta = delta_qty + closed_qty
@@ -1147,14 +1166,15 @@ async def _recover_broker_position_deficit(
     trigger_settlement_callback: (
         Callable[[str, str], Coroutine[Any, Any, None]] | None
     ),
-    db_symbol: str,
-    db_net_qty: Decimal,
-    broker_qty: Decimal,
-    deficit_qty: Decimal,
-    target_entry_action: str = "BUY",
-    tws_completed_orders: dict[int, Trade] | None = None,
+    deficit: _PositionDeficitDetails,
 ) -> Decimal:
     """Verarbeitet ein richtungsscharfes Broker-Positionsdefizit für ein Symbol und gibt die geschlossene Menge zurück."""
+    db_symbol = deficit.db_symbol
+    db_net_qty = deficit.db_net_qty
+    broker_qty = deficit.broker_qty
+    deficit_qty = deficit.deficit_qty
+    target_entry_action = deficit.target_entry_action
+    tws_completed_orders = deficit.tws_completed_orders
     query_entries = """
         SELECT o.order_id, o.trade_group_id, o.account_id, o.quantity, o.strategy_name,
                o.sec_type, o.exchange, o.action
