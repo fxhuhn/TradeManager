@@ -11,11 +11,7 @@ from datetime import datetime
 from enum import Enum, auto
 from typing import Any
 
-from app.core.market_hours import (
-    BERLIN_TIMEZONE,
-    get_market_timezone,
-    localize_market_time,
-)
+from app.core.market_hours import BERLIN_TIMEZONE, localize_market_time
 
 _SHORT_LOCATE_REJECTED_ORDER_IDS: set[int] = set()
 _MAX_TRACKED_SHORT_LOCATE_IDS = 5000
@@ -261,7 +257,7 @@ def is_market_closed_for_symbol(
         True, wenn der aktuelle Zeitpunkt gleich oder nach dem regulären Marktschluss liegt.
     """
     now_local = localize_market_time(symbol, current_time)
-    if get_market_timezone(symbol) == BERLIN_TIMEZONE:
+    if now_local.tzinfo == BERLIN_TIMEZONE:
         market_close = now_local.replace(hour=17, minute=30, second=0, microsecond=0)
     else:
         market_close = now_local.replace(hour=16, minute=0, second=0, microsecond=0)

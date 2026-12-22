@@ -148,10 +148,6 @@ This section provides a detailed reference of all public classes and functions i
 - `clean_ib_async_warnings_processor` (Function): Standardizes warnings from the `ib_async` library.
 - `configure_logging` (Function): Sets up structured logger output.
 
-### 4.4 Module: `app.core.market_hours`
-- `get_market_timezone` (Function): Resolves the authoritative exchange timezone (`Europe/Berlin` for `.DE` symbols, otherwise `America/New_York`).
-- `localize_market_time` (Function): Localizes a `datetime` (or current clock time if `None`) into the symbol's exchange timezone.
-
 ### 4.4 Module: `app.core.models`
 - `decimal_from_db` (Function): Safely extracts Decimal values from DB row representation.
 - `parse_positive_decimal` (Function): Converts a value to Decimal if it represents a positive number (> 0), else returns None.
@@ -403,4 +399,8 @@ This section provides a detailed reference of all public classes and functions i
 - `format_flex_sync_report` (Function): Formats reconciliation report for console output.
 - `run_flex_sync` (Function): Runs sync pipeline from file or web service.
 - `main` (Function): CLI entrypoint for flex query synchronization.
+
+### 4.28 Module: `app.core.market_hours`
+- `get_market_timezone` (Function): Resolves the authoritative exchange timezone (`Europe/Berlin` for `.DE` symbols, otherwise `America/New_York`).
+- `localize_market_time` (Function): Localizes a `datetime` (or current clock time if `None`) into the symbol's exchange timezone.
 
