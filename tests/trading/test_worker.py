@@ -2520,3 +2520,123 @@ async def test_verify_margin_and_cushion_bafin_futures_cash_insufficient(
         limit_value=Decimal("2000.0"),
         cushion_percentage=Decimal("95.0"),
     )
+
+
+@pytest.mark.asyncio
+async def test_handle_whatif_simulation_failure_reauth_followup_error_marks_db_error(
+    db, test_config: Config
+) -> None:
+    """Verifiziert, dass ein Fehler bei der Folge-What-If nach Reauth die Order in der DB auf Error setzt."""
+    from app.trading.worker import _handle_whatif_simulation_failure
+
+    await db.execute(
+        """
+        INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, target_price, status)
+        VALUES (91, 'TG_REAUTH_FAIL', 'ACC1', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'LMT', 150.0, 'Created')
+        """
+    )
+    await db.commit()
+
+    entry_order = OrderRow(
+        order_id=91,
+        perm_id=0,
+        parent_id=None,
+        trade_group_id="TG_REAUTH_FAIL",
+        account_id="ACC1",
+        bracket_role="ENTRY",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="BUY",
+        quantity=10,
+        order_type="LMT",
+        target_price=Decimal("150.0"),
+        tif="DAY",
+        strategy_name="Momentum",
+        status="Created",
+    )
+
+    mock_ib = MagicMock()
+    mock_ib.whatIfOrderAsync = AsyncMock(side_effect=RuntimeError("Gateway timeout"))
+    mock_notifier = MagicMock()
+
+    with patch(
+        "app.trading.worker.handle_reauthorization_wait",
+        new=AsyncMock(return_value=True),
+    ):
+        ok, updated_order, state = await _handle_whatif_simulation_failure(
+            db=db,
+            interactive_brokers=mock_ib,
+            contract=MagicMock(),
+            simulated_order=MagicMock(),
+            entry_order=entry_order,
+            config=test_config,
+            notifier=mock_notifier,
+            exception=RuntimeError("Reauth required"),
+            captured_errors=[
+                (91, 201, "Order rejected - reason: Token verification required")
+            ],
+            whatif_timeout_s=5.0,
+        )
+
+    assert ok is False
+    assert updated_order.status == "Error"
+    assert state is None
+
+    async with db.execute("SELECT status FROM orders WHERE order_id = 91") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    assert row["status"] == "Error"
+
+
+@pytest.mark.asyncio
+async def test_handle_whatif_simulation_failure_reauth_expired_returns_cancelled(
+    db, test_config: Config
+) -> None:
+    """Verifiziert, dass eine abgelaufene Reauth-Warteschleife den Status Cancelled zurückgibt."""
+    from app.trading.worker import _handle_whatif_simulation_failure
+
+    entry_order = OrderRow(
+        order_id=92,
+        perm_id=0,
+        parent_id=None,
+        trade_group_id="TG_REAUTH_CANCEL",
+        account_id="ACC1",
+        bracket_role="ENTRY",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="BUY",
+        quantity=10,
+        order_type="LMT",
+        target_price=Decimal("150.0"),
+        tif="DAY",
+        strategy_name="Momentum",
+        status="Created",
+    )
+
+    mock_ib = MagicMock()
+    mock_notifier = MagicMock()
+
+    with patch(
+        "app.trading.worker.handle_reauthorization_wait",
+        new=AsyncMock(return_value=False),
+    ):
+        ok, updated_order, state = await _handle_whatif_simulation_failure(
+            db=db,
+            interactive_brokers=mock_ib,
+            contract=MagicMock(),
+            simulated_order=MagicMock(),
+            entry_order=entry_order,
+            config=test_config,
+            notifier=mock_notifier,
+            exception=RuntimeError("Reauth required"),
+            captured_errors=[
+                (92, 201, "Order rejected - reason: Token verification required")
+            ],
+            whatif_timeout_s=5.0,
+        )
+
+    assert ok is False
+    assert updated_order.status == "Cancelled"
+    assert state is None

@@ -314,3 +314,41 @@ async def test_fetch_historical_trades_skips_cancelled_orders_without_fills(
     trade_groups = [t.trade_group_id for t in historical_trades]
     assert "950_DipBuyer_STX" not in trade_groups
     assert "1239_NDXMomentum_STX" in trade_groups
+
+
+@pytest.mark.asyncio
+async def test_reconcile_trades_continues_when_ib_positions_raises(
+    memory_db: aiosqlite.Connection,
+) -> None:
+    """Verifiziert, dass ein Fehler bei ib.positions() nur geloggt wird und Reconciliation fortfährt."""
+    from unittest.mock import MagicMock
+
+    from app.services.flex_query.models import FlexTradeRecord
+
+    mock_ib = MagicMock()
+    mock_ib.positions.side_effect = RuntimeError("TWS socket temporarily unavailable")
+
+    service = FlexReconciliationService(
+        db=memory_db,
+        config=FlexQueryConfig(token="test", query_id="12345"),
+        interactive_brokers_session=mock_ib,
+    )
+
+    unmatched_trade = FlexTradeRecord(
+        account_id="U19605236",
+        symbol="NVDA",
+        date_time="2026-09-10;150000",
+        buy_sell="SELL",
+        quantity=Decimal("10"),
+        price=Decimal("120.00"),
+        total_commission=Decimal("-1.00"),
+        trade_id="EXEC_NVDA_ERR_POS",
+    )
+
+    reconciled, settled = await service.reconcile_trades(
+        trades=(unmatched_trade,),
+        historical_trades=(),
+    )
+
+    assert (reconciled, settled) == (0, 0)
+    mock_ib.positions.assert_called_once()

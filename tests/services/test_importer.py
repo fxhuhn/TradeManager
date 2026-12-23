@@ -2128,3 +2128,117 @@ async def test_standalone_exit_skipped_when_already_settled(
     kwargs = mock_notifier.send_importer_info.call_args[1]
     assert kwargs["title"] == "TRADE BEREITS GESCHLOSSEN"
     assert "bereits final abgerechnet" in kwargs["details"]
+
+
+@pytest.mark.asyncio
+async def test_process_and_upsert_group_skips_standalone_exit_value_error(
+    mock_config: Config, db
+) -> None:
+    """Verifiziert, dass ValueError('Standalone exit order imported...') abgefangen und False geliefert wird."""
+    from app.services.csv_reader import LegRow
+    from app.services.importer import _process_and_upsert_group
+
+    await db.execute(
+        """
+        INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, status)
+        VALUES (601, 'TG_ORPHAN_EXIT', 'U12345', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'MKT', 'Filled')
+        """
+    )
+    await db.commit()
+
+    exit_leg = LegRow(
+        "TG_ORPHAN_EXIT",
+        "EXIT",
+        "AAPL",
+        "STK",
+        "SMART",
+        "U12345",
+        "SELL",
+        10,
+        "MKT",
+        None,
+        "DAY",
+        "Test",
+    )
+
+    mock_ib = MagicMock()
+    mock_ib.managedAccounts.return_value = ["U12345"]
+    mock_notifier = MagicMock()
+    mock_notifier.send_importer_info = AsyncMock()
+    queue = asyncio.Queue()
+
+    with patch(
+        "app.services.importer._upsert_trade_group_legs",
+        new=AsyncMock(
+            side_effect=ValueError(
+                "Standalone exit order imported without active ENTRY"
+            )
+        ),
+    ):
+        result = await _process_and_upsert_group(
+            db=db,
+            interactive_brokers=mock_ib,
+            trade_group_id="TG_ORPHAN_EXIT",
+            raw_legs=[exit_leg],
+            queue=queue,
+            notifier=mock_notifier,
+            config=mock_config,
+        )
+
+    assert result is False
+    assert queue.qsize() == 0
+
+
+@pytest.mark.asyncio
+async def test_process_and_upsert_group_reraises_unexpected_value_error(
+    mock_config: Config, db
+) -> None:
+    """Verifiziert, dass andere ValueErrors aus _upsert_trade_group_legs nicht verschluckt werden."""
+    from app.services.csv_reader import LegRow
+    from app.services.importer import _process_and_upsert_group
+
+    await db.execute(
+        """
+        INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, status)
+        VALUES (602, 'TG_UNEXPECTED_ERR', 'U12345', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'MKT', 'Filled')
+        """
+    )
+    await db.commit()
+
+    exit_leg = LegRow(
+        "TG_UNEXPECTED_ERR",
+        "EXIT",
+        "AAPL",
+        "STK",
+        "SMART",
+        "U12345",
+        "SELL",
+        10,
+        "MKT",
+        None,
+        "DAY",
+        "Test",
+    )
+
+    mock_ib = MagicMock()
+    mock_ib.managedAccounts.return_value = ["U12345"]
+    mock_notifier = MagicMock()
+    mock_notifier.send_importer_info = AsyncMock()
+    queue = asyncio.Queue()
+
+    with (
+        patch(
+            "app.services.importer._upsert_trade_group_legs",
+            new=AsyncMock(side_effect=ValueError("Unexpected DB constraint mismatch")),
+        ),
+        pytest.raises(ValueError, match="Unexpected DB constraint mismatch"),
+    ):
+        await _process_and_upsert_group(
+            db=db,
+            interactive_brokers=mock_ib,
+            trade_group_id="TG_UNEXPECTED_ERR",
+            raw_legs=[exit_leg],
+            queue=queue,
+            notifier=mock_notifier,
+            config=mock_config,
+        )
