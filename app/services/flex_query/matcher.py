@@ -13,6 +13,10 @@ from decimal import Decimal
 
 from app.core.models import CashLedgerRow
 from app.services.flex_query.models import (
+    FlexBorrowFeeRecord,
+    FlexCashTransactionRecord,
+    FlexDividendAccrualRecord,
+    FlexTradeFeeRecord,
     FlexTradeRecord,
     ParsedFlexStatement,
 )
@@ -362,55 +366,77 @@ def match_flex_statement(
     Returns:
         list[CashLedgerRow]: Liste normalisierter Buchungssätze für cash_ledger.
     """
-    ledger_rows: list[CashLedgerRow] = []
+    return [
+        *_match_borrow_fees(statement.borrow_fees, historical_trades),
+        *_match_dividend_accruals(statement.dividend_accruals, historical_trades),
+        *_match_cash_transactions(statement.cash_transactions, historical_trades),
+        *_match_trade_fees(statement.trade_fees, historical_trades),
+    ]
 
-    # 1. HardToBorrowDetails zuordnen
-    for htb in statement.borrow_fees:
+
+def _match_borrow_fees(
+    borrow_fees: Sequence[FlexBorrowFeeRecord],
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> list[CashLedgerRow]:
+    """Ordnet Hard-to-Borrow-Gebühren passenden Short-Trades zu."""
+    ledger_rows: list[CashLedgerRow] = []
+    for borrow_fee_record in borrow_fees:
         matched_trade = _find_matching_trade(
-            symbol=htb.symbol,
-            target_date=htb.value_date,
-            action="SELL",  # Nur Short-Trades zahlen Borrow-Fees
+            symbol=borrow_fee_record.symbol,
+            target_date=borrow_fee_record.value_date,
+            action="SELL",
             trades=historical_trades,
         )
         trade_group_id = matched_trade.trade_group_id if matched_trade else None
-        ref_id = generate_external_reference_id(
-            htb.account_id,
-            htb.value_date,
-            htb.symbol,
+        reference_id = generate_external_reference_id(
+            borrow_fee_record.account_id,
+            borrow_fee_record.value_date,
+            borrow_fee_record.symbol,
             "BORROW_FEE",
-            htb.borrow_fee,
+            borrow_fee_record.borrow_fee,
         )
         ledger_rows.append(
             CashLedgerRow(
-                account_id=htb.account_id,
+                account_id=borrow_fee_record.account_id,
                 trade_group_id=trade_group_id,
-                symbol=htb.symbol,
+                symbol=borrow_fee_record.symbol,
                 category="BORROW_FEE",
-                description=htb.description or f"Hard-to-Borrow fee for {htb.symbol}",
-                amount=htb.borrow_fee,
-                currency=htb.currency,
-                fx_rate_to_base=htb.fx_rate_to_base,
-                amount_in_base=htb.borrow_fee * htb.fx_rate_to_base,
+                description=(
+                    borrow_fee_record.description
+                    or f"Hard-to-Borrow fee for {borrow_fee_record.symbol}"
+                ),
+                amount=borrow_fee_record.borrow_fee,
+                currency=borrow_fee_record.currency,
+                fx_rate_to_base=borrow_fee_record.fx_rate_to_base,
+                amount_in_base=(
+                    borrow_fee_record.borrow_fee * borrow_fee_record.fx_rate_to_base
+                ),
                 status="SETTLED",
-                effective_date=htb.value_date,
-                settled_date=htb.value_date,
+                effective_date=borrow_fee_record.value_date,
+                settled_date=borrow_fee_record.value_date,
                 source="FLEX_QUERY",
-                external_reference_id=ref_id,
+                external_reference_id=reference_id,
             )
         )
+    return ledger_rows
 
-    # 2. OpenDividendAccruals zuordnen (Status: PENDING)
-    for accrual in statement.dividend_accruals:
+
+def _match_dividend_accruals(
+    dividend_accruals: Sequence[FlexDividendAccrualRecord],
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> list[CashLedgerRow]:
+    """Ordnet offene Dividendenabgrenzungen (inkl. Quellensteuer) Long-Trades zu."""
+    ledger_rows: list[CashLedgerRow] = []
+    for accrual in dividend_accruals:
         matched_trade = _find_matching_trade(
             symbol=accrual.symbol,
             target_date=accrual.ex_date,
-            action="BUY",  # Dividendenansprüche entstehen bei Long-Positionen
+            action="BUY",
             trades=historical_trades,
         )
         trade_group_id = matched_trade.trade_group_id if matched_trade else None
 
-        # Brutto-Dividende buchen
-        ref_gross = generate_external_reference_id(
+        reference_gross = generate_external_reference_id(
             accrual.account_id,
             accrual.ex_date,
             accrual.symbol,
@@ -423,7 +449,9 @@ def match_flex_statement(
                 trade_group_id=trade_group_id,
                 symbol=accrual.symbol,
                 category="DIVIDEND",
-                description=f"Accrued gross dividend for {accrual.symbol} (Ex: {accrual.ex_date})",
+                description=(
+                    f"Accrued gross dividend for {accrual.symbol} (Ex: {accrual.ex_date})"
+                ),
                 amount=accrual.gross_amount,
                 currency=accrual.currency,
                 fx_rate_to_base=accrual.fx_rate_to_base,
@@ -432,13 +460,12 @@ def match_flex_statement(
                 effective_date=accrual.ex_date,
                 settled_date=accrual.pay_date,
                 source="FLEX_QUERY",
-                external_reference_id=ref_gross,
+                external_reference_id=reference_gross,
             )
         )
 
-        # Quellensteuer als Gegenposten buchen (falls > 0)
         if accrual.tax > Decimal("0.0"):
-            ref_tax = generate_external_reference_id(
+            reference_tax = generate_external_reference_id(
                 accrual.account_id,
                 accrual.ex_date,
                 accrual.symbol,
@@ -461,181 +488,181 @@ def match_flex_statement(
                     effective_date=accrual.ex_date,
                     settled_date=accrual.pay_date,
                     source="FLEX_QUERY",
-                    external_reference_id=ref_tax,
+                    external_reference_id=reference_tax,
                 )
             )
+    return ledger_rows
 
-    # 3. CashTransactions zuordnen
-    for tx in statement.cash_transactions:
-        clean_date = parse_ibkr_date(tx.date_time)
-        tx_type = tx.transaction_type.strip().lower()
-        desc_lower = tx.description.lower()
-        symbol = tx.symbol if tx.symbol else None
 
-        # Externe Kapitaltransfers (Einlagen/Entnahmen) strikt ignorieren
-        if _is_capital_transfer(tx_type, desc_lower):
+def _classify_cash_transaction(
+    transaction_type: str,
+    description_lower: str,
+) -> tuple[str | None, str | None]:
+    """Klassifiziert eine Cash-Transaktion in (Ledger-Kategorie, Trade-Matching-Action)."""
+    if "payment in lieu" in transaction_type or "payment in lieu" in description_lower:
+        return "PAYMENT_IN_LIEU", "SELL"
+    if "dividend" in transaction_type:
+        return "DIVIDEND", "BUY"
+    if "withholding tax" in transaction_type:
+        return "WITHHOLDING_TAX", "BUY"
+    if "broker interest paid" in transaction_type:
+        return "INTEREST_DEBIT", None
+    if "broker interest received" in transaction_type:
+        if "syep" in description_lower or "managed securities" in description_lower:
+            return "SYEP_INCOME", None
+        return "INTEREST_CREDIT", None
+    if "other fees" in transaction_type or "fee" in transaction_type:
+        if any(
+            keyword in description_lower for keyword in ("cme", "globex", "market data")
+        ):
+            return "MARKET_DATA", None
+        return "OTHER_FEE", None
+    return None, None
+
+
+def _match_cash_transactions(
+    cash_transactions: Sequence[FlexCashTransactionRecord],
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> list[CashLedgerRow]:
+    """Ordnet Cash-Transaktionen (Dividenden, Steuern, Zinsen, Gebühren) zu."""
+    ledger_rows: list[CashLedgerRow] = []
+    for transaction_record in cash_transactions:
+        clean_date = parse_ibkr_date(transaction_record.date_time)
+        transaction_type = transaction_record.transaction_type.strip().lower()
+        description_lower = transaction_record.description.lower()
+        symbol = transaction_record.symbol if transaction_record.symbol else None
+
+        if _is_capital_transfer(transaction_type, description_lower):
             continue
 
-        trade_group_id = None
-        category: str | None = None
-
-        if "payment in lieu" in tx_type or "payment in lieu" in desc_lower:
-            category = "PAYMENT_IN_LIEU"
-            if symbol:
-                matched = _find_matching_trade(
-                    symbol, clean_date, "SELL", historical_trades
-                )
-                trade_group_id = matched.trade_group_id if matched else None
-        elif "dividend" in tx_type:
-            category = "DIVIDEND"
-            if symbol:
-                matched = _find_matching_trade(
-                    symbol, clean_date, "BUY", historical_trades
-                )
-                trade_group_id = matched.trade_group_id if matched else None
-        elif "withholding tax" in tx_type:
-            category = "WITHHOLDING_TAX"
-            if symbol:
-                matched = _find_matching_trade(
-                    symbol, clean_date, "BUY", historical_trades
-                )
-                trade_group_id = matched.trade_group_id if matched else None
-        elif "broker interest paid" in tx_type:
-            category = "INTEREST_DEBIT"
-        elif "broker interest received" in tx_type:
-            if "syep" in desc_lower or "managed securities" in desc_lower:
-                category = "SYEP_INCOME"
-            else:
-                category = "INTEREST_CREDIT"
-        elif "other fees" in tx_type or "fee" in tx_type:
-            if (
-                "cme" in desc_lower
-                or "globex" in desc_lower
-                or "market data" in desc_lower
-            ):
-                category = "MARKET_DATA"
-            else:
-                category = "OTHER_FEE"
-
-        # Transaktionen ohne bekannten Gebühren- oder Ertrags-Typ überspringen
+        category, match_action = _classify_cash_transaction(
+            transaction_type, description_lower
+        )
         if category is None:
             continue
 
-        ref_id = generate_external_reference_id(
-            tx.account_id,
-            tx.date_time,
-            tx.transaction_type,
-            tx.symbol,
-            tx.amount,
-            tx.currency,
-            tx.fx_rate_to_base,
-            tx.description,
-        )
+        trade_group_id: str | None = None
+        if symbol and match_action is not None:
+            matched_trade = _find_matching_trade(
+                symbol, clean_date, match_action, historical_trades
+            )
+            trade_group_id = matched_trade.trade_group_id if matched_trade else None
 
+        reference_id = generate_external_reference_id(
+            transaction_record.account_id,
+            transaction_record.date_time,
+            transaction_record.transaction_type,
+            transaction_record.symbol,
+            transaction_record.amount,
+            transaction_record.currency,
+            transaction_record.fx_rate_to_base,
+            transaction_record.description,
+        )
         ledger_rows.append(
             CashLedgerRow(
-                account_id=tx.account_id,
+                account_id=transaction_record.account_id,
                 trade_group_id=trade_group_id,
                 symbol=symbol,
                 category=category,
-                description=tx.description,
-                amount=tx.amount,
-                currency=tx.currency,
-                fx_rate_to_base=tx.fx_rate_to_base,
-                amount_in_base=tx.amount * tx.fx_rate_to_base,
+                description=transaction_record.description,
+                amount=transaction_record.amount,
+                currency=transaction_record.currency,
+                fx_rate_to_base=transaction_record.fx_rate_to_base,
+                amount_in_base=(
+                    transaction_record.amount * transaction_record.fx_rate_to_base
+                ),
                 status="SETTLED",
                 effective_date=clean_date,
                 settled_date=clean_date,
                 source="FLEX_QUERY",
-                external_reference_id=ref_id,
+                external_reference_id=reference_id,
             )
         )
+    return ledger_rows
 
-    # 4. Commission Details / Trade Fees zuordnen
-    for fee_record in statement.trade_fees:
-        clean_date = parse_ibkr_date(fee_record.date_time)
-        matched_trade_group: str | None = None
 
-        # Suche nach übereinstimmender Order- oder Exec-ID
-        for trade in historical_trades:
-            if fee_record.trade_id and fee_record.trade_id in trade.exec_ids:
-                matched_trade_group = trade.trade_group_id
-                break
+def _resolve_trade_fee_group(
+    fee_record: FlexTradeFeeRecord,
+    clean_date: str,
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> str | None:
+    """Ermittelt die zugehörige Trade-Gruppe einer Trade-Fee per ID oder Symbol/Datum-Fallback."""
+    for trade in historical_trades:
+        if fee_record.trade_id and fee_record.trade_id in trade.exec_ids:
+            return trade.trade_group_id
+        if (
+            fee_record.order_reference
+            and fee_record.order_reference.lstrip("-").isdigit()
+        ):
+            reference_order_id = int(fee_record.order_reference)
             if (
-                fee_record.order_reference
-                and fee_record.order_reference.lstrip("-").isdigit()
+                reference_order_id in trade.order_ids
+                or reference_order_id in trade.perm_ids
             ):
-                ref_int = int(fee_record.order_reference)
-                if ref_int in trade.order_ids or ref_int in trade.perm_ids:
-                    matched_trade_group = trade.trade_group_id
-                    break
+                return trade.trade_group_id
 
-        # Falls keine direkte ID gematcht wurde, Fallback über Symbol und Datum
-        if not matched_trade_group and fee_record.symbol:
-            matched = _find_matching_trade(
-                symbol=fee_record.symbol,
-                target_date=clean_date,
-                action=fee_record.buy_sell,
-                trades=historical_trades,
-            )
-            matched_trade_group = matched.trade_group_id if matched else None
+    if not fee_record.symbol:
+        return None
+    matched_trade = _find_matching_trade(
+        symbol=fee_record.symbol,
+        target_date=clean_date,
+        action=fee_record.buy_sell,
+        trades=historical_trades,
+    )
+    return matched_trade.trade_group_id if matched_trade else None
 
-        # Regulatorische Gebühren buchen
-        if fee_record.third_party_regulatory_charge != Decimal("0.0"):
-            ref_reg = generate_external_reference_id(
-                fee_record.account_id,
-                fee_record.date_time,
-                fee_record.symbol,
-                "REGULATORY_FEE",
+
+def _match_trade_fees(
+    trade_fees: Sequence[FlexTradeFeeRecord],
+    historical_trades: Sequence[HistoricalTradeContext],
+) -> list[CashLedgerRow]:
+    """Ordnet regulatorische und Börsengebühren aus Commission-Details zu."""
+    ledger_rows: list[CashLedgerRow] = []
+    for fee_record in trade_fees:
+        clean_date = parse_ibkr_date(fee_record.date_time)
+        matched_trade_group = _resolve_trade_fee_group(
+            fee_record, clean_date, historical_trades
+        )
+
+        fee_components = (
+            (
                 fee_record.third_party_regulatory_charge,
-            )
-            reg_amount = -abs(fee_record.third_party_regulatory_charge)
-            ledger_rows.append(
-                CashLedgerRow(
-                    account_id=fee_record.account_id,
-                    trade_group_id=matched_trade_group,
-                    symbol=fee_record.symbol,
-                    category="REGULATORY_FEE",
-                    description=f"Regulatory fee for {fee_record.symbol}",
-                    amount=reg_amount,
-                    currency=fee_record.currency,
-                    fx_rate_to_base=fee_record.fx_rate_to_base,
-                    amount_in_base=reg_amount * fee_record.fx_rate_to_base,
-                    status="SETTLED",
-                    effective_date=clean_date,
-                    settled_date=clean_date,
-                    source="FLEX_QUERY",
-                    external_reference_id=ref_reg,
-                )
-            )
-
-        # Börsengebühren buchen
-        if fee_record.third_party_execution_charge != Decimal("0.0"):
-            ref_exch = generate_external_reference_id(
+                "REGULATORY_FEE",
+                f"Regulatory fee for {fee_record.symbol}",
+            ),
+            (
+                fee_record.third_party_execution_charge,
+                "EXCHANGE_FEE",
+                f"Exchange fee for {fee_record.symbol}",
+            ),
+        )
+        for charge, category, description in fee_components:
+            if charge == Decimal("0.0"):
+                continue
+            reference_id = generate_external_reference_id(
                 fee_record.account_id,
                 fee_record.date_time,
                 fee_record.symbol,
-                "EXCHANGE_FEE",
-                fee_record.third_party_execution_charge,
+                category,
+                charge,
             )
-            exch_amount = -abs(fee_record.third_party_execution_charge)
+            fee_amount = -abs(charge)
             ledger_rows.append(
                 CashLedgerRow(
                     account_id=fee_record.account_id,
                     trade_group_id=matched_trade_group,
                     symbol=fee_record.symbol,
-                    category="EXCHANGE_FEE",
-                    description=f"Exchange fee for {fee_record.symbol}",
-                    amount=exch_amount,
+                    category=category,
+                    description=description,
+                    amount=fee_amount,
                     currency=fee_record.currency,
                     fx_rate_to_base=fee_record.fx_rate_to_base,
-                    amount_in_base=exch_amount * fee_record.fx_rate_to_base,
+                    amount_in_base=fee_amount * fee_record.fx_rate_to_base,
                     status="SETTLED",
                     effective_date=clean_date,
                     settled_date=clean_date,
                     source="FLEX_QUERY",
-                    external_reference_id=ref_exch,
+                    external_reference_id=reference_id,
                 )
             )
-
     return ledger_rows
