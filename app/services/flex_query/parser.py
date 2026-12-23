@@ -76,12 +76,25 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
     to_date = parse_ibkr_date(statement_element.attrib.get("toDate", ""))
     when_generated = statement_element.attrib.get("whenGenerated", "").strip()
 
-    trade_fees: list[FlexTradeFeeRecord] = []
-    borrow_fees: list[FlexBorrowFeeRecord] = []
-    dividend_accruals: list[FlexDividendAccrualRecord] = []
-    cash_transactions: list[FlexCashTransactionRecord] = []
+    return ParsedFlexStatement(
+        account_id=account_id,
+        from_date=from_date,
+        to_date=to_date,
+        when_generated=when_generated,
+        trade_fees=_parse_trade_fees(statement_element, account_id),
+        borrow_fees=_parse_borrow_fees(statement_element, account_id),
+        dividend_accruals=_parse_dividend_accruals(statement_element, account_id),
+        cash_transactions=_parse_cash_transactions(statement_element, account_id),
+        trades=_parse_trades(statement_element, account_id),
+    )
 
-    # 1. Commission Details / Trades parsing
+
+def _parse_trade_fees(
+    statement_element: Any,
+    account_id: str,
+) -> tuple[FlexTradeFeeRecord, ...]:
+    """Extrahiert unbundled Commission-/Trade-Fee-Datensätze aus dem Statement."""
+    trade_fees: list[FlexTradeFeeRecord] = []
     for trade_node in statement_element.findall(
         ".//CommissionDetail"
     ) + statement_element.findall(".//Trade"):
@@ -128,35 +141,51 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
                 exchange=trade_node.attrib.get("exchange"),
             )
         )
+    return tuple(trade_fees)
 
-    # 2. HardToBorrowDetails parsing
-    for htb_node in statement_element.findall(
+
+def _parse_borrow_fees(
+    statement_element: Any,
+    account_id: str,
+) -> tuple[FlexBorrowFeeRecord, ...]:
+    """Extrahiert tägliche Hard-to-Borrow-Gebühren aus dem Statement."""
+    borrow_fees: list[FlexBorrowFeeRecord] = []
+    for borrow_node in statement_element.findall(
         ".//HardToBorrowDetail"
     ) + statement_element.findall(".//BorrowFeeDetail"):
-        record_account = htb_node.attrib.get("accountId", account_id).strip()
-        raw_date = htb_node.attrib.get("valueDate") or htb_node.attrib.get("date", "")
+        record_account = borrow_node.attrib.get("accountId", account_id).strip()
+        raw_date = borrow_node.attrib.get("valueDate") or borrow_node.attrib.get(
+            "date", ""
+        )
         borrow_fees.append(
             FlexBorrowFeeRecord(
                 account_id=record_account,
                 value_date=parse_ibkr_date(raw_date),
-                symbol=htb_node.attrib.get("symbol", "").strip().upper(),
-                description=htb_node.attrib.get("description", "").strip(),
-                quantity=to_decimal(htb_node.attrib.get("quantity")),
+                symbol=borrow_node.attrib.get("symbol", "").strip().upper(),
+                description=borrow_node.attrib.get("description", "").strip(),
+                quantity=to_decimal(borrow_node.attrib.get("quantity")),
                 borrow_fee_rate=to_decimal(
-                    htb_node.attrib.get("borrowFeeRate")
-                    or htb_node.attrib.get("feeRate")
+                    borrow_node.attrib.get("borrowFeeRate")
+                    or borrow_node.attrib.get("feeRate")
                 ),
                 borrow_fee=to_decimal(
-                    htb_node.attrib.get("borrowFee") or htb_node.attrib.get("fee")
+                    borrow_node.attrib.get("borrowFee") or borrow_node.attrib.get("fee")
                 ),
-                currency=htb_node.attrib.get("currency", "USD").strip(),
+                currency=borrow_node.attrib.get("currency", "USD").strip(),
                 fx_rate_to_base=to_decimal(
-                    htb_node.attrib.get("fxRateToBase"), Decimal("1.0")
+                    borrow_node.attrib.get("fxRateToBase"), Decimal("1.0")
                 ),
             )
         )
+    return tuple(borrow_fees)
 
-    # 3. OpenDividendAccruals parsing
+
+def _parse_dividend_accruals(
+    statement_element: Any,
+    account_id: str,
+) -> tuple[FlexDividendAccrualRecord, ...]:
+    """Extrahiert offene Dividenden-Abgrenzungen aus dem Statement."""
+    dividend_accruals: list[FlexDividendAccrualRecord] = []
     for accrual_node in statement_element.findall(".//OpenDividendAccrual"):
         record_account = accrual_node.attrib.get("accountId", account_id).strip()
         dividend_accruals.append(
@@ -178,8 +207,15 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
                 ),
             )
         )
+    return tuple(dividend_accruals)
 
-    # 4. CashTransactions parsing
+
+def _parse_cash_transactions(
+    statement_element: Any,
+    account_id: str,
+) -> tuple[FlexCashTransactionRecord, ...]:
+    """Extrahiert Cash-Transaktionen aus dem Statement."""
+    cash_transactions: list[FlexCashTransactionRecord] = []
     for cash_node in statement_element.findall(".//CashTransaction"):
         record_account = cash_node.attrib.get("accountId", account_id).strip()
         cash_transactions.append(
@@ -197,8 +233,14 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
                 trade_id=cash_node.attrib.get("tradeID"),
             )
         )
+    return tuple(cash_transactions)
 
-    # 5. Trades / Executions parsing (Sektion Trades / TradeConfirm / Order)
+
+def _parse_trades(
+    statement_element: Any,
+    account_id: str,
+) -> tuple[FlexTradeRecord, ...]:
+    """Extrahiert deduplizierte Ausführungs-Datensätze aus der Trades-Sektion."""
     trade_nodes = statement_element.findall(
         ".//Trades/Trade"
     ) + statement_element.findall(".//TradeConfirm")
@@ -234,11 +276,9 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
 
         ib_exec_id = (node.attrib.get("ibExecutionID") or "").strip() or None
         ib_order_id = (node.attrib.get("ibOrderID") or "").strip() or None
-
         order_ref = (
             node.attrib.get("orderReference") or node.attrib.get("ibOrderID") or ""
         ).strip()
-
         notes = (node.attrib.get("notes") or node.attrib.get("code") or "").strip()
 
         trades.append(
@@ -270,18 +310,7 @@ def parse_flex_xml(xml_content: str | bytes) -> ParsedFlexStatement:
                 ib_order_id=ib_order_id,
             )
         )
-
-    return ParsedFlexStatement(
-        account_id=account_id,
-        from_date=from_date,
-        to_date=to_date,
-        when_generated=when_generated,
-        trade_fees=tuple(trade_fees),
-        borrow_fees=tuple(borrow_fees),
-        dividend_accruals=tuple(dividend_accruals),
-        cash_transactions=tuple(cash_transactions),
-        trades=tuple(trades),
-    )
+    return tuple(trades)
 
 
 # Alias für semantische Einheitlichkeit
