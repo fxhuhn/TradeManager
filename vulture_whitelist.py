@@ -61,10 +61,6 @@ AccountMetricsReport
 ContainerStatusReport
 name_or_id
 
-# Worker public models and execution contexts
-WorkerExecutionContext
-_.database
-
 # Cash Ledger and Flex Query public models and attributes
 CashLedgerRow
 SettledTradeAllInRow

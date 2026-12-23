@@ -276,13 +276,10 @@ async def _send_trade_group_emergency_alert(
 
 
 async def _ensure_entry_order_submitted(
-    db: aiosqlite.Connection,
-    interactive_brokers: IB,
+    context: WorkerExecutionContext,
     entry_order: OrderRow,
     child_orders: list[OrderRow],
     trade_group_id: str,
-    notifier: TelegramNotifier,
-    config: Config,
     placed_orders: list[OrderRow],
     is_broker_connected: Callable[[], bool] | None = None,
 ) -> OrderRow | None:
@@ -293,12 +290,12 @@ async def _ensure_entry_order_submitted(
             trade_group_id=trade_group_id,
         )
         updated_entry = await _process_entry_order(
-            db,
-            interactive_brokers,
+            context.database,
+            context.interactive_brokers,
             entry_order,
             child_orders,
-            notifier,
-            config,
+            context.notifier,
+            context.config,
             placed_orders,
             is_broker_connected=is_broker_connected,
         )
@@ -313,7 +310,7 @@ async def _ensure_entry_order_submitted(
                 else "Error"
             )
             await _abort_remaining_trade_group_orders(
-                db, trade_group_id, failure_status
+                context.database, trade_group_id, failure_status
             )
             return None
         if updated_entry.status == "Created":
@@ -330,7 +327,7 @@ async def _ensure_entry_order_submitted(
             trade_group_id=trade_group_id,
         )
         await _abort_remaining_trade_group_orders(
-            db, trade_group_id, entry_order.status
+            context.database, trade_group_id, entry_order.status
         )
         return None
 
@@ -372,15 +369,18 @@ async def process_trade_group(
 
         is_post_fill: Final[bool] = entry_order.status == "Filled"
         placed_orders: list[OrderRow] = []
+        context = WorkerExecutionContext(
+            database=db,
+            interactive_brokers=interactive_brokers,
+            notifier=notifier,
+            config=config,
+        )
 
         validated_entry = await _ensure_entry_order_submitted(
-            db=db,
-            interactive_brokers=interactive_brokers,
+            context=context,
             entry_order=entry_order,
             child_orders=child_orders,
             trade_group_id=trade_group_id,
-            notifier=notifier,
-            config=config,
             placed_orders=placed_orders,
             is_broker_connected=is_broker_connected,
         )
@@ -390,14 +390,11 @@ async def process_trade_group(
         entry_order = validated_entry
 
         await _process_child_orders(
-            db,
-            interactive_brokers,
-            entry_order,
-            child_orders,
-            is_post_fill,
-            notifier,
-            config,
-            placed_orders,
+            context=context,
+            entry_order=entry_order,
+            child_orders=child_orders,
+            is_post_fill=is_post_fill,
+            placed_orders=placed_orders,
             is_broker_connected=is_broker_connected,
             broker_connected_event=broker_connected_event,
         )
@@ -508,35 +505,12 @@ async def _check_cushion_limit(
 
 
 async def _evaluate_margin_warnings(
-    interactive_brokers: IB,
     entry_order: OrderRow,
     init_margin_after: Decimal,
     equity_with_loan: Decimal,
     notifier: TelegramNotifier,
 ) -> None:
-    """Sendet bei Bedarf Warnungen bezüglich Cash-Überdeckung oder hoher Margin-Auslastung (>50%)."""
-    total_cash = _get_account_value(
-        interactive_brokers, entry_order.account_id, "TotalCashValue"
-    ) or Decimal("0.0")
-
-    if entry_order.target_price is not None:
-        purchase_value = Decimal(str(entry_order.quantity)) * entry_order.target_price
-        if purchase_value > total_cash:
-            margin_needed = purchase_value - total_cash
-            logger.info(
-                "Trade requires margin usage.",
-                purchase_value=float(purchase_value),
-                available_cash=float(total_cash),
-                margin_needed=float(margin_needed),
-            )
-            await notifier.send_margin_utilization_warning(
-                symbol=entry_order.symbol,
-                account_id=entry_order.account_id,
-                purchase_value=purchase_value,
-                total_cash=total_cash,
-                margin_needed=margin_needed,
-            )
-
+    """Sendet bei Bedarf eine Warnung bei hoher Margin-Auslastung (>50%)."""
     margin_usage_percentage = Decimal("0.0")
     if equity_with_loan > Decimal("0.0"):
         margin_usage_percentage = (init_margin_after / equity_with_loan) * Decimal(
@@ -831,13 +805,10 @@ async def _run_whatif_with_error_capture(
 
 
 async def _handle_whatif_simulation_failure(
-    db: aiosqlite.Connection,
-    interactive_brokers: IB,
+    context: WorkerExecutionContext,
     contract: Contract,
     simulated_order: Order,
     entry_order: OrderRow,
-    config: Config,
-    notifier: TelegramNotifier,
     exception: Exception,
     captured_errors: list[tuple[int, int, str]],
     whatif_timeout_s: float,
@@ -848,6 +819,10 @@ async def _handle_whatif_simulation_failure(
     Returns:
         tuple of (simulation_succeeded_or_recovered, updated_entry_order, recovered_order_state)
     """
+    db = context.database
+    interactive_brokers = context.interactive_brokers
+    config = context.config
+    notifier = context.notifier
     specific_error_code, specific_error_msg = _resolve_captured_tws_error(
         captured_errors, exception
     )
@@ -1037,13 +1012,15 @@ async def _verify_margin_and_cushion(
         )
     except Exception as simulation_exception:
         success, entry_order, order_state = await _handle_whatif_simulation_failure(
-            db=db,
-            interactive_brokers=interactive_brokers,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=interactive_brokers,
+                notifier=notifier,
+                config=config,
+            ),
             contract=contract,
             simulated_order=simulated_order,
             entry_order=entry_order,
-            config=config,
-            notifier=notifier,
             exception=simulation_exception,
             captured_errors=captured_errors,
             whatif_timeout_s=whatif_timeout_s,
@@ -1053,19 +1030,17 @@ async def _verify_margin_and_cushion(
 
     if order_state:
         init_margin_after = Decimal(str(order_state.initMarginAfter or "0.0"))
-        try:
-            raw_margin_before = getattr(order_state, "initMarginBefore", None)
-            init_margin_before = (
-                Decimal(str(raw_margin_before))
-                if raw_margin_before is not None
-                and str(raw_margin_before).replace(".", "", 1).isdigit()
-                else Decimal("0.0")
-            )
-        except Exception as margin_parse_error:
-            logger.debug(
-                "Fallback to 0.0 for initMarginBefore",
-                error=str(margin_parse_error),
-            )
+        raw_margin_before = getattr(order_state, "initMarginBefore", None)
+        if raw_margin_before is not None and str(raw_margin_before).strip() != "":
+            try:
+                init_margin_before = Decimal(str(raw_margin_before))
+            except (InvalidOperation, ValueError) as margin_parse_error:
+                logger.debug(
+                    "Fallback to 0.0 for initMarginBefore",
+                    error=str(margin_parse_error),
+                )
+                init_margin_before = Decimal("0.0")
+        else:
             init_margin_before = Decimal("0.0")
         equity_with_loan = Decimal(str(order_state.equityWithLoanAfter or "0.0"))
 
@@ -1120,7 +1095,6 @@ async def _verify_margin_and_cushion(
             return False, entry_order
 
         await _evaluate_margin_warnings(
-            interactive_brokers,
             entry_order,
             init_margin_after,
             equity_with_loan,
@@ -1173,14 +1147,16 @@ async def _transmit_entry_order(
         "Sending ENTRY order to TWS", order_id=tws_order_id, symbol=entry_order.symbol
     )
     success = await _place_and_verify_order(
-        db,
-        interactive_brokers,
-        contract,
-        ib_entry_order,
-        entry_order,
-        tws_order_id,
-        notifier,
-        config=config,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=interactive_brokers,
+            notifier=notifier,
+            config=config,
+        ),
+        contract=contract,
+        ib_order=ib_entry_order,
+        order_row=entry_order,
+        tws_order_id=tws_order_id,
         is_broker_connected=is_broker_connected,
     )
     if not success:
@@ -1261,13 +1237,10 @@ async def _sync_transmitted_tif_to_db(
 
 
 async def _process_child_orders(
-    db: aiosqlite.Connection,
-    interactive_brokers: IB,
+    context: WorkerExecutionContext,
     entry_order: OrderRow,
     child_orders: list[OrderRow],
     is_post_fill: bool,
-    notifier: TelegramNotifier,
-    config: Config,
     placed_orders: list[OrderRow],
     is_broker_connected: Callable[[], bool] | None = None,
     broker_connected_event: asyncio.Event | None = None,
@@ -1277,14 +1250,11 @@ async def _process_child_orders(
     for iteration_index, child in enumerate(created_children):
         is_last = iteration_index == len(created_children) - 1
         success, updated_child = await _place_single_child_order(
-            db,
-            interactive_brokers,
-            child,
-            entry_order,
-            is_post_fill,
-            is_last,
-            notifier,
-            config,
+            context=context,
+            child=child,
+            entry_order=entry_order,
+            is_post_fill=is_post_fill,
+            is_last=is_last,
             sibling_orders=child_orders,
             is_broker_connected=is_broker_connected,
             broker_connected_event=broker_connected_event,
@@ -1359,19 +1329,20 @@ def _configure_child_order_transmission(
 
 
 async def _place_single_child_order(
-    db: aiosqlite.Connection,
-    interactive_brokers: IB,
+    context: WorkerExecutionContext,
     child: OrderRow,
     entry_order: OrderRow,
     is_post_fill: bool,
     is_last: bool,
-    notifier: TelegramNotifier,
-    config: Config,
     sibling_orders: Sequence[OrderRow] = (),
     is_broker_connected: Callable[[], bool] | None = None,
     broker_connected_event: asyncio.Event | None = None,
 ) -> tuple[bool, OrderRow]:
     """Bereitet eine einzelne untergeordnete Order vor und übermittelt sie an TWS."""
+    db = context.database
+    interactive_brokers = context.interactive_brokers
+    notifier = context.notifier
+    config = context.config
     logger.info(
         "Processing child order",
         bracket_role=child.bracket_role,
@@ -1464,14 +1435,11 @@ async def _place_single_child_order(
         role=child.bracket_role,
     )
     success = await _place_and_verify_order(
-        db,
-        interactive_brokers,
-        contract,
-        ib_child_order,
-        child,
-        tws_order_id,
-        notifier,
-        config=config,
+        context=context,
+        contract=contract,
+        ib_order=ib_child_order,
+        order_row=child,
+        tws_order_id=tws_order_id,
         is_broker_connected=is_broker_connected,
     )
     if not success:
@@ -1562,17 +1530,18 @@ async def _handle_unconfirmed_submission(
 
 
 async def _place_and_verify_order(
-    db: aiosqlite.Connection,
-    interactive_brokers: IB,
+    context: WorkerExecutionContext,
     contract: Contract,
     ib_order: Order,
     order_row: OrderRow,
     tws_order_id: int,
-    notifier: TelegramNotifier,
-    config: Config | None = None,
     is_broker_connected: Callable[[], bool] | None = None,
 ) -> bool:
     """Sendet die Order und prüft auf Fehler (z. B. Read-Only Modus oder WAN-Verlust)."""
+    db = context.database
+    interactive_brokers = context.interactive_brokers
+    notifier = context.notifier
+    config = context.config
     trade = interactive_brokers.placeOrder(contract, ib_order)
 
     await _wait_for_order_submission(trade)

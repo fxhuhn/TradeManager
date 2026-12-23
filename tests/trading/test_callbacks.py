@@ -49,16 +49,14 @@ def mock_config() -> Config:
         log_file_path="data/app.log",
         log_rotation_backup_count=5,
     )
-    account = AccountConfig(default_limit_pct=0.05)
+    account = AccountConfig()
     telegram = TelegramConfig(
         bot_token="test_token",
         chat_id="test_chat",
         rate_limit_delay_s=1.5,
         request_timeout_s=10.0,
     )
-    return Config(
-        tws=tws, app=app, account=account, telegram=telegram, strategy_limits={}
-    )
+    return Config(tws=tws, app=app, account=account, telegram=telegram)
 
 
 @pytest.mark.asyncio

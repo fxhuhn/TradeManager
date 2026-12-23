@@ -804,31 +804,6 @@ class TelegramNotifier:
         )
         return await self.send_message(message)
 
-    async def send_margin_utilization_warning(
-        self,
-        symbol: str,
-        account_id: str,
-        purchase_value: Decimal,
-        total_cash: Decimal,
-        margin_needed: Decimal,
-    ) -> bool:
-        """Sendet eine Meldung, wenn für einen Kauf Margin (Fremdkapital) genutzt wird."""
-        message = build_tree_message(
-            title="MARGIN-NUTZUNG ERFORDERLICH",
-            context=symbol,
-            emoji="ℹ️",
-            rows=[
-                ("Konto", f"<code>{account_id}</code>"),
-                ("Kaufwert", f"<code>$ {purchase_value:,.2f}</code>"),
-                ("Verfügbares Cash", f"<code>$ {total_cash:,.2f}</code>"),
-                (
-                    "Info",
-                    f"Zusätzliche Margin von <code>$ {margin_needed:,.2f}</code> wird beansprucht.",
-                ),
-            ],
-        )
-        return await self.send_message(message)
-
     async def send_high_margin_usage_warning(
         self,
         symbol: str,

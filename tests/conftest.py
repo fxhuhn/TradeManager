@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from decimal import Decimal
 from pathlib import Path
 
 import aiosqlite
@@ -74,11 +75,8 @@ def test_config() -> Config:
         log_rotation_backup_count=5,
     )
     account = AccountConfig(
-        default_limit_pct=0.05,
-        margin_multiplier_factor=2.0,
-        sizing_mode="margin_adjusted_capital",
-        max_margin_usage_pct=0.80,
-        min_cushion_pct=0.10,
+        max_margin_usage_pct=Decimal("0.80"),
+        min_cushion_pct=Decimal("0.10"),
     )
     telegram = TelegramConfig(
         bot_token="test_token",
@@ -97,7 +95,6 @@ def test_config() -> Config:
         account=account,
         telegram=telegram,
         futures=futures,
-        strategy_limits={},
     )
 
 

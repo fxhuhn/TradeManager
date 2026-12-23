@@ -57,13 +57,7 @@ def test_config() -> Config:
         log_file_path="data/app.log",
         log_rotation_backup_count=5,
     )
-    account = AccountConfig(
-        default_limit_pct=0.05,
-        margin_multiplier_factor=2.0,
-        sizing_mode="margin_adjusted_capital",
-        max_margin_usage_pct=0.80,
-        min_cushion_pct=0.10,
-    )
+    account = AccountConfig()
     telegram = TelegramConfig(
         bot_token="test_token",
         chat_id="test_chat",
@@ -71,9 +65,7 @@ def test_config() -> Config:
         request_timeout_s=10.0,
         docker_socket_path="/nonexistent/docker.sock",
     )
-    return Config(
-        tws=tws, app=app, account=account, telegram=telegram, strategy_limits={}
-    )
+    return Config(tws=tws, app=app, account=account, telegram=telegram)
 
 
 @pytest.mark.asyncio

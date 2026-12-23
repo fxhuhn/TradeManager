@@ -2,7 +2,7 @@
 Import- und Directory-Watcher-Dienste für Order-CSV-Dateien.
 
 Überwacht ein konfiguriertes Verzeichnis nach CSV-Dateien mit Orders,
-validiert deren Inhalt, führt Kapitalallokation und Downscaling durch,
+validiert deren Inhalt, prüft den BaFin-Cash-Schutz für Futures,
 speichert die Orders in der Datenbank und reiht sie in die Execution Queue ein.
 """
 
@@ -49,11 +49,9 @@ class AccountBalanceMetrics:
 
 @dataclass
 class BatchCashBudget:
-    """Verfolgt das verbleibende freie Futures-Cash und kumuliertes Equity-Kapital während eines CSV-Import-Batches."""
+    """Verfolgt das verbleibende freie Futures-Cash (BaFin-Cash-Schutz) während eines CSV-Import-Batches."""
 
     available_futures_cash: Decimal
-    allocated_equity_funds: Decimal = Decimal("0.0")
-    allocated_equity_margin: Decimal = Decimal("0.0")
 
 
 async def csv_directory_watcher(
@@ -735,117 +733,6 @@ async def _process_and_upsert_group(
                 remaining_cash=float(batch_cash_budget.available_futures_cash),
             )
 
-    if entry_leg and existing_active_entry is None and not is_future_transformed:
-        balance_metrics = await fetch_account_balance_metrics(
-            interactive_brokers, account_id
-        )
-
-        strategy_limit_percentage = Decimal(str(config.account.default_limit_pct))
-        strategy_name = entry_leg.strategy_name
-        if strategy_name and strategy_name in config.strategy_limits:
-            strategy_limit_percentage = Decimal(
-                str(config.strategy_limits[strategy_name])
-            )
-
-        margin_multiplier = Decimal(str(config.account.margin_multiplier_factor))
-        effective_available_funds = balance_metrics.available_funds_value
-        effective_total_cash = balance_metrics.total_cash_value
-        if batch_cash_budget is not None:
-            effective_available_funds = max(
-                Decimal("0.0"),
-                effective_available_funds - batch_cash_budget.allocated_equity_margin,
-            )
-            effective_total_cash = max(
-                Decimal("0.0"),
-                effective_total_cash - batch_cash_budget.allocated_equity_funds,
-            )
-
-        maximum_capital_allocation = determine_maximum_capital_allocation(
-            net_liquidation_value=balance_metrics.net_liquidation_value,
-            available_funds_value=effective_available_funds,
-            total_cash_value=effective_total_cash,
-            margin_multiplier_factor=margin_multiplier,
-            sizing_mode=config.account.sizing_mode,
-            allocation_limit_percentage=strategy_limit_percentage,
-        )
-
-        logger.debug(
-            "Capital sizing calculated",
-            trade_group_id=trade_group_id,
-            strategy=strategy_name,
-            limit_percentage=float(strategy_limit_percentage),
-            sizing_mode=config.account.sizing_mode,
-            max_allocation=float(maximum_capital_allocation),
-            original_quantity=entry_leg.quantity,
-        )
-
-        if maximum_capital_allocation <= Decimal("0.0"):
-            logger.warning(
-                "No available allocation capital. Skipping group.",
-                trade_group_id=trade_group_id,
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Übersprungen",
-                details=f"Kein verfuegbares Allokations-Kapital fuer Account {account_id}.",
-                emoji="⚠️",
-                title="KAPITAL-FEHLER",
-            )
-            return False
-
-        target_quantity = calculate_downscaled_quantity(
-            target_quantity=entry_leg.quantity,
-            target_price=entry_leg.target_price,
-            max_allocation=maximum_capital_allocation,
-        )
-
-        if target_quantity < entry_leg.quantity:
-            logger.debug(
-                "Capital sizing downscaled quantity",
-                trade_group_id=trade_group_id,
-                original_qty=entry_leg.quantity,
-                downscaled_qty=target_quantity,
-                max_allocation=float(maximum_capital_allocation),
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Menge Reduziert",
-                details=(
-                    f"Positionsgröße wurde aufgrund von Kapitalsizing-Regeln von "
-                    f"{entry_leg.quantity} auf {target_quantity} Stück reduziert "
-                    f"(Max. Allokation: {float(maximum_capital_allocation):.2f} EUR)."
-                ),
-                emoji="⚖️",
-                title="KAPITAL-SIZING",
-            )
-
-        if target_quantity <= 0:
-            logger.warning(
-                "Sizing resulted in Qty <= 0. Skipping group.",
-                trade_group_id=trade_group_id,
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Reduziert auf 0",
-                details=f"Erforderliches Kapital überschreitet Limit ({float(maximum_capital_allocation):.2f}).",
-                emoji="⚠️",
-                title="SIZING-FEHLER",
-            )
-            return False
-
-        if batch_cash_budget is not None and entry_leg.target_price is not None:
-            allocated_notional = Decimal(str(target_quantity)) * entry_leg.target_price
-            batch_cash_budget.allocated_equity_funds += allocated_notional
-            if (
-                config.account.sizing_mode == "margin_adjusted_capital"
-                and margin_multiplier > Decimal("0.0")
-            ):
-                batch_cash_budget.allocated_equity_margin += (
-                    allocated_notional / margin_multiplier
-                )
-            else:
-                batch_cash_budget.allocated_equity_margin += allocated_notional
-
     if not entry_leg:
         # 1. Prüfen, ob die Trade-Gruppe bereits final abgewickelt (settled) ist
         async with db.execute(
@@ -931,27 +818,6 @@ async def _process_and_upsert_group(
             return False
         else:
             raise
-
-
-def calculate_downscaled_quantity(
-    target_quantity: int,
-    target_price: Decimal | None,
-    max_allocation: Decimal,
-) -> int:
-    """
-    Berechnet die reduzierte Positionsgröße basierend auf dem verfügbaren Kapitallimit.
-
-    Pure Function: Keine I/O-Zugriffe, rein deterministisch und isoliert testbar.
-    """
-    if target_price is None or target_price <= Decimal("0.0"):
-        return target_quantity
-
-    entry_cost = Decimal(str(target_quantity)) * target_price
-    if entry_cost <= max_allocation:
-        return target_quantity
-
-    quantity_adjusted = int(max_allocation // target_price)
-    return max(0, quantity_adjusted)
 
 
 async def _upsert_trade_group_legs(
@@ -1335,35 +1201,6 @@ async def fetch_account_balance_metrics(
         cushion_pct=calc_cushion,
         buying_power=retrieved_values.get("BuyingPower", buying_power),
     )
-
-
-def determine_maximum_capital_allocation(
-    net_liquidation_value: Decimal,
-    available_funds_value: Decimal,
-    total_cash_value: Decimal,
-    margin_multiplier_factor: Decimal,
-    sizing_mode: str,
-    allocation_limit_percentage: Decimal,
-) -> Decimal:
-    """
-    Berechnet das maximale Kapitalallokationslimit fuer eine Order.
-
-    Pure Function: Keine Seiteneffekte, rein deterministisch.
-    """
-    if sizing_mode == "total_cash":
-        return total_cash_value
-
-    # Bei Margin-Modus:
-    # 1. Berechne theoretisches Limit basierend auf dem Gesamtkapital (Net Liquidation Value)
-    margin_adjusted_limit = (
-        net_liquidation_value * margin_multiplier_factor * allocation_limit_percentage
-    )
-
-    # 2. Begrenze es auf das tatsaechlich verfuegbare Kapital (AvailableFunds) unter Beruecksichtigung des Margin-Faktors,
-    #    um eine Ablehnung durch TWS wegen mangelnder Deckung zu vermeiden.
-    maximum_buying_power_limit = available_funds_value * margin_multiplier_factor
-
-    return min(margin_adjusted_limit, maximum_buying_power_limit)
 
 
 async def get_next_temp_id(db: aiosqlite.Connection) -> int:

@@ -537,34 +537,6 @@ async def test_send_margin_limit_exceeded(mock_config: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_margin_utilization_warning(
-    mock_config: MagicMock,
-) -> None:
-    """Verifies that send_margin_utilization_warning formats correctly."""
-    # Arrange
-    notifier = TelegramNotifier(mock_config)
-
-    # Act
-    with patch.object(notifier, "send_message", new_callable=AsyncMock) as mock_send:
-        mock_send.return_value = True
-        await notifier.send_margin_utilization_warning(
-            symbol="AAPL",
-            account_id="DU123",
-            purchase_value=Decimal("80000"),
-            total_cash=Decimal("50000"),
-            margin_needed=Decimal("30000"),
-        )
-
-        # Assert
-        mock_send.assert_called_once()
-        called_text = mock_send.call_args[0][0]
-        assert "ℹ️ <b>MARGIN-NUTZUNG ERFORDERLICH</b>" in called_text
-        assert "$ 80,000.00" in called_text
-        assert "$ 50,000.00" in called_text
-        assert "$ 30,000.00" in called_text
-
-
-@pytest.mark.asyncio
 async def test_send_high_margin_usage_warning(mock_config: MagicMock) -> None:
     """Verifies that send_high_margin_usage_warning formats correctly."""
     # Arrange

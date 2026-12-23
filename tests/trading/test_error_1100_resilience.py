@@ -20,6 +20,7 @@ from app.trading.recovery import (
     should_requeue_unconfirmed_order,
 )
 from app.trading.worker import (
+    WorkerExecutionContext,
     _place_and_verify_order,
     execution_worker,
     should_abort_unconfirmed_submission,
@@ -369,14 +370,16 @@ async def test_place_and_verify_order_resets_to_created_on_wan_drop_during_submi
 
     with patch("app.trading.worker._wait_for_order_submission", new=AsyncMock()):
         success = await _place_and_verify_order(
-            db=db,
-            interactive_brokers=ib,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=ib,
+                notifier=notifier,
+                config=test_config,
+            ),
             contract=trade.contract,
             ib_order=ib_order,
             order_row=order_row,
             tws_order_id=2596,
-            notifier=notifier,
-            config=test_config,
             is_broker_connected=lambda: False,
         )
 
@@ -420,14 +423,16 @@ async def test_place_and_verify_order_allows_slow_ack_when_wan_connected(
 
     with patch("app.trading.worker._wait_for_order_submission", new=AsyncMock()):
         success = await _place_and_verify_order(
-            db=db,
-            interactive_brokers=ib,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=ib,
+                notifier=_make_mock_notifier(),
+                config=test_config,
+            ),
             contract=trade.contract,
             ib_order=ib_order,
             order_row=order_row,
             tws_order_id=2600,
-            notifier=_make_mock_notifier(),
-            config=test_config,
             is_broker_connected=lambda: True,
         )
 
@@ -709,14 +714,16 @@ async def test_handle_unconfirmed_submission_marks_error_when_max_retries_exceed
 
     with patch("app.trading.worker._wait_for_order_submission", new=AsyncMock()):
         success = await _place_and_verify_order(
-            db=db,
-            interactive_brokers=ib,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=ib,
+                notifier=notifier,
+                config=test_config,
+            ),
             contract=trade.contract,
             ib_order=ib_order,
             order_row=order_row,
             tws_order_id=2610,
-            notifier=notifier,
-            config=test_config,
             is_broker_connected=lambda: False,
         )
 
@@ -763,13 +770,15 @@ async def test_ensure_entry_order_submitted_preserves_children_when_entry_deferr
         new=AsyncMock(return_value=deferred_entry),
     ):
         result = await _ensure_entry_order_submitted(
-            db=db,
-            interactive_brokers=MagicMock(),
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=MagicMock(),
+                notifier=_make_mock_notifier(),
+                config=test_config,
+            ),
             entry_order=entry_row,
             child_orders=[child_row],
             trade_group_id="TG_DEFER",
-            notifier=_make_mock_notifier(),
-            config=test_config,
             placed_orders=[],
             is_broker_connected=lambda: False,
         )

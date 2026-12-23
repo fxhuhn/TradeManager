@@ -58,13 +58,10 @@ class AppConfig:
 
 @dataclass(frozen=True)
 class AccountConfig:
-    """Konto- und Kapitalallokationseinstellungen."""
+    """Konto- und Margin-Sicherheitseinstellungen."""
 
-    default_limit_pct: float
-    margin_multiplier_factor: float = 2.0
-    sizing_mode: str = "margin_adjusted_capital"
-    max_margin_usage_pct: float = 0.80
-    min_cushion_pct: float = 0.10
+    max_margin_usage_pct: Decimal = Decimal("0.80")
+    min_cushion_pct: Decimal = Decimal("0.10")
 
 
 @dataclass(frozen=True)
@@ -152,7 +149,6 @@ class Config:
     telegram: TelegramConfig
     futures: FuturesConfig = field(default_factory=FuturesConfig)
     flex_query: FlexQueryConfig = field(default_factory=FlexQueryConfig)
-    strategy_limits: dict[str, float] = field(default_factory=dict)
 
 
 VALID_ENV_KEY_PATTERN = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -193,6 +189,14 @@ def _to_float(val: object, default: float = 0.0) -> float:
     if isinstance(val, float | int):
         return float(val)
     return float(str(val))
+
+
+def _to_decimal(value: object, default: Decimal) -> Decimal:
+    if value is None:
+        return default
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
 
 
 def _parse_tws_config(
@@ -275,25 +279,17 @@ def _parse_app_config(app_data: dict[str, object]) -> AppConfig:
 
 def _parse_account_config(account_data: dict[str, object]) -> AccountConfig:
     account_config = AccountConfig(
-        default_limit_pct=_to_float(account_data.get("default_limit_pct"), 0.05),
-        margin_multiplier_factor=_to_float(
-            account_data.get("margin_multiplier_factor"), 2.0
+        max_margin_usage_pct=_to_decimal(
+            account_data.get("max_margin_usage_pct"), Decimal("0.80")
         ),
-        sizing_mode=str(account_data.get("sizing_mode", "margin_adjusted_capital")),
-        max_margin_usage_pct=_to_float(account_data.get("max_margin_usage_pct"), 0.80),
-        min_cushion_pct=_to_float(account_data.get("min_cushion_pct"), 0.10),
+        min_cushion_pct=_to_decimal(
+            account_data.get("min_cushion_pct"), Decimal("0.10")
+        ),
     )
 
-    if account_config.sizing_mode not in ("margin_adjusted_capital", "total_cash"):
-        raise ValueError(
-            f"Ungueltiger sizing_mode: {account_config.sizing_mode}. "
-            "Erlaubt sind 'margin_adjusted_capital' oder 'total_cash'."
-        )
-    if account_config.margin_multiplier_factor <= 0.0:
-        raise ValueError("margin_multiplier_factor muss groesser als 0 sein.")
-    if not (0.0 <= account_config.max_margin_usage_pct <= 1.0):
+    if not (Decimal("0.0") <= account_config.max_margin_usage_pct <= Decimal("1.0")):
         raise ValueError("max_margin_usage_pct muss zwischen 0.0 und 1.0 liegen.")
-    if not (0.0 <= account_config.min_cushion_pct <= 1.0):
+    if not (Decimal("0.0") <= account_config.min_cushion_pct <= Decimal("1.0")):
         raise ValueError("min_cushion_pct muss zwischen 0.0 und 1.0 liegen.")
 
     return account_config
@@ -452,12 +448,6 @@ def load_config(root_path: Path = Path(".")) -> Config:
         toml_data.get("flex_query", {}), environment_variables
     )
 
-    strategy_limits = toml_data.get("strategy_limits", {})
-    typed_strategy_limits = {
-        strategy_name: float(limit_value)
-        for strategy_name, limit_value in strategy_limits.items()
-    }
-
     return Config(
         tws=tws_config,
         app=app_config,
@@ -465,5 +455,4 @@ def load_config(root_path: Path = Path(".")) -> Config:
         telegram=telegram_config,
         futures=futures_config,
         flex_query=flex_query_config,
-        strategy_limits=typed_strategy_limits,
     )

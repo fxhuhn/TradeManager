@@ -24,7 +24,11 @@ from app.services.flex_query.parser import parse_flex_xml
 from app.services.flex_query.service import FlexReconciliationService
 from app.services.importer import run_csv_import
 from app.trading.order_builder import symbols_match
-from app.trading.worker import _place_single_child_order, get_live_position_quantity
+from app.trading.worker import (
+    WorkerExecutionContext,
+    _place_single_child_order,
+    get_live_position_quantity,
+)
 
 
 def test_symbols_match_rejects_different_future_expiries() -> None:
@@ -195,14 +199,16 @@ async def test_worker_blocks_child_order_with_mismatched_future_contract(
     mock_notifier = AsyncMock()
 
     success, updated_child = await _place_single_child_order(
-        db=db,
-        interactive_brokers=mock_ib,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=mock_ib,
+            notifier=mock_notifier,
+            config=test_config,
+        ),
         child=child_row,
         entry_order=entry_row,
         is_post_fill=True,
         is_last=True,
-        notifier=mock_notifier,
-        config=test_config,
     )
 
     assert success is False

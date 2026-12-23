@@ -28,11 +28,7 @@ from app.services.alert_watcher import (
     check_dead_orders,
     check_high_slippage,
 )
-from app.services.importer import (
-    calculate_downscaled_quantity,
-    determine_maximum_capital_allocation,
-    resolve_account_id,
-)
+from app.services.importer import resolve_account_id
 from app.services.telegram_bot import TelegramCommandListener
 
 # =====================================================================
@@ -107,122 +103,8 @@ async def test_sync_and_save_account_metrics_handles_fetch_exception(
 
 
 # =====================================================================
-# 2. IMPORTER CAPITAL SIZING & ALLOCATION MUTANT KILLERS
+# 2. IMPORTER ACCOUNT RESOLUTION MUTANT KILLERS
 # =====================================================================
-
-
-@pytest.mark.parametrize(
-    "net_liq, available, total_cash, margin_factor, mode, limit_pct, expected",
-    [
-        # Structural boundary: Zero net liquidation
-        (
-            Decimal("0.0"),
-            Decimal("10000.0"),
-            Decimal("5000.0"),
-            Decimal("1.0"),
-            "margin",
-            Decimal("0.10"),
-            Decimal("0.0"),
-        ),
-        # Structural boundary: Zero available funds
-        (
-            Decimal("100000.0"),
-            Decimal("0.0"),
-            Decimal("5000.0"),
-            Decimal("1.0"),
-            "margin",
-            Decimal("0.10"),
-            Decimal("0.0"),
-        ),
-        # Total cash mode ignores net liq and limit pct
-        (
-            Decimal("100000.0"),
-            Decimal("50000.0"),
-            Decimal("12345.67"),
-            Decimal("2.0"),
-            "total_cash",
-            Decimal("0.10"),
-            Decimal("12345.67"),
-        ),
-        # Buying power bottleneck (available funds < theoretical margin limit)
-        (
-            Decimal("100000.0"),
-            Decimal("2000.0"),
-            Decimal("5000.0"),
-            Decimal("2.0"),
-            "margin",
-            Decimal("0.20"),
-            Decimal("4000.0"),  # min(100k*2*0.2=40k, 2k*2=4k) -> 4k
-        ),
-        # Margin limit bottleneck (theoretical margin limit < available funds)
-        (
-            Decimal("50000.0"),
-            Decimal("50000.0"),
-            Decimal("50000.0"),
-            Decimal("1.0"),
-            "margin",
-            Decimal("0.10"),
-            Decimal("5000.0"),  # min(50k*1*0.1=5k, 50k*1=50k) -> 5k
-        ),
-    ],
-)
-def test_determine_maximum_capital_allocation_boundary_conditions(
-    net_liq: Decimal,
-    available: Decimal,
-    total_cash: Decimal,
-    margin_factor: Decimal,
-    mode: str,
-    limit_pct: Decimal,
-    expected: Decimal,
-) -> None:
-    """Verifies allocation boundaries, margin bottlenecks, and total cash modes."""
-    # Act
-    actual = determine_maximum_capital_allocation(
-        net_liquidation_value=net_liq,
-        available_funds_value=available,
-        total_cash_value=total_cash,
-        margin_multiplier_factor=margin_factor,
-        sizing_mode=mode,
-        allocation_limit_percentage=limit_pct,
-    )
-
-    # Assert
-    assert actual == expected
-
-
-@pytest.mark.parametrize(
-    "target_qty, target_price, max_allocation, expected_qty",
-    [
-        # Target price is None -> bypass downscaling
-        (100, None, Decimal("500.0"), 100),
-        # Target price is Zero -> bypass downscaling
-        (100, Decimal("0.0"), Decimal("500.0"), 100),
-        # Cost exactly matches max allocation -> no downscale
-        (10, Decimal("50.0"), Decimal("500.0"), 10),
-        # Cost exceeds max allocation -> truncated integer downscale
-        (10, Decimal("60.0"), Decimal("500.0"), 8),  # 500 // 60 = 8
-        # Max allocation insufficient for single share -> 0
-        (5, Decimal("600.0"), Decimal("500.0"), 0),
-        # Negative allocation -> floor at 0
-        (10, Decimal("50.0"), Decimal("-100.0"), 0),
-    ],
-)
-def test_calculate_downscaled_quantity_edge_cases(
-    target_qty: int,
-    target_price: Decimal | None,
-    max_allocation: Decimal,
-    expected_qty: int,
-) -> None:
-    """Verifies integer floor rounding and zero-boundary enforcement in downscaling."""
-    # Act
-    actual_qty = calculate_downscaled_quantity(
-        target_quantity=target_qty,
-        target_price=target_price,
-        max_allocation=max_allocation,
-    )
-
-    # Assert
-    assert actual_qty == expected_qty
 
 
 def test_resolve_account_id_boundary_scenarios() -> None:

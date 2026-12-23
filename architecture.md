@@ -16,7 +16,7 @@ flowchart TB
 
     subgraph Imperative Shell [Imperative Shell: Side Effects & Orchestration]
         Watcher[csv_directory_watcher]
-        Importer[importer.py: Sizing & Import]
+        Importer[importer.py: Import & BaFin Guard]
         DB[(SQLite WAL DB)]
         Queue(((asyncio.Queue)))
         Worker[execution_worker.py]
@@ -30,7 +30,6 @@ flowchart TB
 
     subgraph Functional Core [Functional Core: Pure Math & Rules]
         CSVReader[csv_reader.py: Bracket Validation]
-        SizingMath[importer.py: Downscaling Math]
         OrderBuilder[order_builder.py: ib_async Orders]
         ErrorCodes[error_codes.py: Error Classification]
         Settlement[settlement.py: VWAP & PnL Math]
@@ -46,9 +45,7 @@ flowchart TB
     CSV -->|Detect file| Watcher
     Watcher -->|Raw strings| CSVReader
     CSVReader -->|LegRow structures| Watcher
-    Watcher -->|Compute sizing limits| Importer
-    Importer -->|Scale quantities| SizingMath
-    SizingMath -->|Scaled LegRow list| Importer
+    Watcher -->|Import & BaFin futures check| Importer
     Importer -->|UPSERT orders| DB
     Importer -->|Push trade_group_id| Queue
 
@@ -100,7 +97,7 @@ The system is constructed around a strict set of architectural rules to ensure d
 
 ### 3.1 Import, Sizing & Queueing
 1. **File Watcher Detection**: A background task polls for `orders_YYYY_MM_DD.csv` in `data/orders/` (see [doc/csv_interface.md](file:///Users/produktmanagement/Python/github/TradeManager/doc/csv_interface.md) for the exhaustive CSV interface contract). If found, a sizing check is initiated.
-2. **Capital Zuteilung Limits & Downscaling**: Net liquidation, cash, and buying power are requested from IBKR. The sizing math scales order quantities down symmetrically if estimated costs exceed allocated thresholds. Under BaFin cash protection rules, a batch cash budget reserves required margin for each futures trade group, skipping groups if qualifying cash is exhausted.
+2. **Futures Cash Protection (BaFin)**: Position sizing and strategy allocation are performed upstream. Under BaFin cash protection rules, a batch cash budget reserves required margin for each futures trade group, skipping groups if qualifying cash is exhausted. Equity orders are imported at upstream quantities and validated by TWS What-If margin simulation prior to transmission.
 3. **Database Insertion**: Orders are saved to SQLite with negative temporary parent/child IDs (to maintain bracket structures before TWS ID assignment).
 4. **Worker Queueing**: Valid trade groups are pushed to an asynchronous processing queue (`asyncio.Queue`).
 
@@ -192,9 +189,7 @@ This section provides a detailed reference of all public classes and functions i
 - `BatchCashBudget` (Class): Dataclass managing remaining qualifying futures cash across batch CSV trade groups under BaFin rules.
 - `run_csv_import` (Function): Orchestrates directory polling and loading of new CSV targets.
 - `resolve_account_id` (Function): Queries TWS to determine the default target account ID.
-- `calculate_downscaled_quantity` (Function): Computes downscaled order size to respect capital rules.
 - `fetch_account_balance_metrics` (Function): Fetches real-time account data from IBKR.
-- `determine_maximum_capital_allocation` (Function): Calculates maximum permissible allocation size.
 - `get_next_temp_id` (Function): Queries DB to increment temporary execution sequence.
 
 ### 4.8 Module: `app.services.notifier`
@@ -215,7 +210,6 @@ This section provides a detailed reference of all public classes and functions i
   - `send_importer_info` (Method)
   - `send_bracket_order_submitted` (Method)
   - `send_margin_limit_exceeded` (Method)
-  - `send_margin_utilization_warning` (Method)
   - `send_high_margin_usage_warning` (Method)
   - `send_unassigned_position_recovered` (Method)
   - `send_external_liquidation_alert` (Method)

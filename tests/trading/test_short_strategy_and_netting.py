@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -317,8 +316,7 @@ async def test_same_day_reentry_enqueues_exit_before_entry(
     notifier.send_importer_info = AsyncMock(return_value=True)
     queue: asyncio.Queue[str] = asyncio.Queue()
 
-    cfg = dataclasses.replace(test_config, strategy_limits={"IkarusFade": 0.15})
-    imported = await run_csv_import(db, mock_ib, csv_file, queue, notifier, cfg)
+    imported = await run_csv_import(db, mock_ib, csv_file, queue, notifier, test_config)
 
     assert imported == ["101_IkarusFade_TER", "205_IkarusFade_TER"]
     assert queue.get_nowait() == "101_IkarusFade_TER"
@@ -326,18 +324,17 @@ async def test_same_day_reentry_enqueues_exit_before_entry(
 
 
 @pytest.mark.asyncio
-async def test_batch_cash_budget_uses_margin_ratio_for_8_ikarus_orders(
+async def test_batch_import_preserves_upstream_quantities_for_8_ikarus_orders(
     db: aiosqlite.Connection,
     test_config: Config,
     tmp_path: Path,
 ) -> None:
-    """8 parallele IkarusFade-Orders nutzen im Margin-Modus Reg-T-Margin statt 100% Notional."""
+    """8 parallele IkarusFade-Orders werden ohne Importer-Downscaling in voller Menge importiert."""
     symbols = ["TER", "QCOM", "GLW", "CPRT", "FFIV", "FTNT", "ANET", "KLAC"]
     lines = [
         "trade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name,currency"
     ]
     for idx, sym in enumerate(symbols, start=1):
-        # Jede Order = 150 * 100 = 15.000 USD Notional -> 7.500 USD Reg-T-Margin (bei 2.0x)
         lines.append(
             f"30{idx}_IkarusFade_{sym},ENTRY,{sym},STK,SMART,DU123,SELL,150,LMT,100.00,DAY,IkarusFade,"
         )
@@ -358,12 +355,10 @@ async def test_batch_cash_budget_uses_margin_ratio_for_8_ikarus_orders(
     notifier.send_importer_info = AsyncMock(return_value=True)
     queue: asyncio.Queue[str] = asyncio.Queue()
 
-    cfg = dataclasses.replace(test_config, strategy_limits={"IkarusFade": 0.15})
-    imported = await run_csv_import(db, mock_ib, csv_file, queue, notifier, cfg)
+    imported = await run_csv_import(db, mock_ib, csv_file, queue, notifier, test_config)
 
-    # Bei 50.000 AvailableFunds und 7.500 Margin je 15.000-Notional-Order:
-    # 6 volle Orders (45.000 Margin) + 7. Order reduziert auf 100 Stk (5.000 Margin) = 7 importiert (statt nur 4!)
-    assert len(imported) == 7
+    # Alle 8 Orders werden unverändert importiert; Margin-Prüfung erfolgt via TWS What-If im Worker
+    assert len(imported) == 8
 
 
 # ---------------------------------------------------------------------------

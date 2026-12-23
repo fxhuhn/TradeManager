@@ -12,7 +12,6 @@ from ib_async import AccountValue
 from app.core.config import AccountConfig, AppConfig, Config, TelegramConfig, TwsConfig
 from app.services.importer import (
     csv_directory_watcher,
-    determine_maximum_capital_allocation,
     fetch_account_balance_metrics,
     resolve_account_id,
     run_csv_import,
@@ -47,59 +46,14 @@ def mock_config() -> Config:
         log_file_path="data/app.log",
         log_rotation_backup_count=5,
     )
-    account = AccountConfig(default_limit_pct=0.05)
+    account = AccountConfig()
     telegram = TelegramConfig(
         bot_token="test_token",
         chat_id="test_chat",
         rate_limit_delay_s=1.5,
         request_timeout_s=10.0,
     )
-    return Config(
-        tws=tws, app=app, account=account, telegram=telegram, strategy_limits={}
-    )
-
-
-def test_determine_maximum_capital_allocation_total_cash() -> None:
-    """Prüft, dass bei sizing_mode 'total_cash' nur der TotalCashValue zurückgegeben wird."""
-    allocation = determine_maximum_capital_allocation(
-        net_liquidation_value=Decimal("100000.0"),
-        available_funds_value=Decimal("50000.0"),
-        total_cash_value=Decimal("40000.0"),
-        margin_multiplier_factor=Decimal("2.0"),
-        sizing_mode="total_cash",
-        allocation_limit_percentage=Decimal("0.05"),
-    )
-    assert allocation == Decimal("40000.0")
-
-
-def test_determine_maximum_capital_allocation_margin_adjusted() -> None:
-    """Prüft, dass bei margin_adjusted_capital das theoretische Limit (NLV * Margin * Limit) greift."""
-    allocation = determine_maximum_capital_allocation(
-        net_liquidation_value=Decimal("100000.0"),
-        available_funds_value=Decimal("50000.0"),
-        total_cash_value=Decimal("40000.0"),
-        margin_multiplier_factor=Decimal("2.0"),
-        sizing_mode="margin_adjusted_capital",
-        allocation_limit_percentage=Decimal("0.05"),
-    )
-    # 100000 * 2.0 * 0.05 = 10000. Capped by available_funds * 2.0 = 100000.
-    assert allocation == Decimal("10000.0")
-
-
-def test_determine_maximum_capital_allocation_margin_adjusted_limited_by_funds() -> (
-    None
-):
-    """Prüft, dass bei unzureichendem AvailableFunds das Limit durch AvailableFunds * Margin gedeckelt wird."""
-    allocation = determine_maximum_capital_allocation(
-        net_liquidation_value=Decimal("100000.0"),
-        available_funds_value=Decimal("10000.0"),
-        total_cash_value=Decimal("5000.0"),
-        margin_multiplier_factor=Decimal("2.0"),
-        sizing_mode="margin_adjusted_capital",
-        allocation_limit_percentage=Decimal("0.50"),
-    )
-    # 100000 * 2.0 * 0.50 = 100000. Capped by available_funds * 2.0 = 20000.
-    assert allocation == Decimal("20000.0")
+    return Config(tws=tws, app=app, account=account, telegram=telegram)
 
 
 @pytest.mark.asyncio
@@ -474,24 +428,21 @@ async def test_run_csv_import_handles_standalone_exit_gracefully(
 
 
 @pytest.mark.asyncio
-async def test_run_csv_import_sends_telegram_on_downscaling(
+async def test_run_csv_import_preserves_upstream_quantity_without_downscaling(
     tmp_path: Path, mock_config: Config, db
 ) -> None:
-    """Verifies that run_csv_import triggers a downscaling alert if capital sizing limits the quantity."""
+    """Verifies that run_csv_import imports upstream equity quantities verbatim without downscaling."""
     csv_file = tmp_path / "orders_2026_07_06.csv"
-    # An entry with high quantity (100) and target price 100.0. Total cost = 10,000.00.
     csv_content = (
         "trade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name\n"
         "1001_DipBuyer_GLW,ENTRY,GLW,STK,SMART,DU123456,BUY,100,LMT,100.00,DAY,DipBuyer\n"
     )
     csv_file.write_text(csv_content, encoding="utf-8")
 
-    # Mock TWS so capital sizing limits allocation to e.g. 5,000.00 (which will downscale 100 to 50)
     mock_interactive_brokers = MagicMock()
     mock_interactive_brokers.managedAccounts.return_value = ["DU123456"]
     mock_interactive_brokers.isConnected.return_value = True
-
-    # 5% of 100,000 NLV = 5,000 allocation.
+    mock_interactive_brokers.positions.return_value = []
     mock_interactive_brokers.accountValues.return_value = [
         AccountValue(
             account="DU123456",
@@ -522,13 +473,12 @@ async def test_run_csv_import_sends_telegram_on_downscaling(
 
     from datetime import datetime as real_datetime
 
-    # Mock datetime to a Monday (July 6, 2026) to make the test weekday-independent
     mock_now = real_datetime(2026, 7, 6, 12, 0, 0)
     with patch("app.services.importer.datetime") as mock_datetime:
         mock_datetime.side_effect = real_datetime
         mock_datetime.now.return_value = mock_now
 
-        await run_csv_import(
+        imported = await run_csv_import(
             db=db,
             interactive_brokers=mock_interactive_brokers,
             csv_path=csv_file,
@@ -537,12 +487,13 @@ async def test_run_csv_import_sends_telegram_on_downscaling(
             config=mock_config,
         )
 
-    # Check that a notification for downscaling was sent
-    mock_notifier.send_importer_info.assert_called_once()
-    kwargs = mock_notifier.send_importer_info.call_args[1]
-    assert kwargs["status"] == "Menge Reduziert"
-    assert kwargs["title"] == "KAPITAL-SIZING"
-    assert "von 100 auf 50 Stück" in kwargs["details"]
+    assert imported == ["1001_DipBuyer_GLW"]
+    mock_notifier.send_importer_info.assert_not_called()
+    async with db.execute(
+        "SELECT quantity FROM orders WHERE trade_group_id = '1001_DipBuyer_GLW'"
+    ) as cursor:
+        row = await cursor.fetchone()
+        assert row["quantity"] == 100
 
 
 @pytest.mark.asyncio
@@ -1016,121 +967,6 @@ async def test_dipbuyer_bracket_allowed_on_thursday(
 
 
 @pytest.mark.asyncio
-async def test_process_and_upsert_group_zero_allocation_and_downscaled_to_zero(
-    mock_config: Config, db
-) -> None:
-    """Verifies handling when capital allocation or downscaled quantity is <= 0."""
-    from app.services.csv_reader import LegRow
-    from app.services.importer import _process_and_upsert_group
-
-    mock_ib = MagicMock()
-    mock_ib.managedAccounts.return_value = ["U12345"]
-    mock_ib.accountValues.return_value = [
-        AccountValue(
-            account="U12345",
-            tag="NetLiquidation",
-            value="0.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="AvailableFunds",
-            value="0.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="TotalCashValue",
-            value="0.00",
-            currency="EUR",
-            modelCode="",
-        ),
-    ]
-    mock_notifier = MagicMock()
-    mock_notifier.send_importer_info = AsyncMock()
-    mock_queue = asyncio.Queue()
-
-    leg = LegRow(
-        trade_group_id="group_zero_cap",
-        bracket_role="ENTRY",
-        symbol="AAPL",
-        sec_type="STK",
-        exchange="SMART",
-        account_id="U12345",
-        action="BUY",
-        quantity=10,
-        order_type="LMT",
-        target_price=Decimal("150.0"),
-        tif="DAY",
-        strategy_name="Test",
-    )
-
-    # 1. Zero capital allocation -> KAPITAL-FEHLER
-    await _process_and_upsert_group(
-        db=db,
-        interactive_brokers=mock_ib,
-        trade_group_id="group_zero_cap",
-        raw_legs=[leg],
-        queue=mock_queue,
-        notifier=mock_notifier,
-        config=mock_config,
-    )
-    assert mock_notifier.send_importer_info.call_args[1]["title"] == "KAPITAL-FEHLER"
-
-    # 2. Downscaled quantity <= 0 -> SIZING-FEHLER
-    mock_ib.accountValues.return_value = [
-        AccountValue(
-            account="U12345",
-            tag="NetLiquidation",
-            value="100.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="AvailableFunds",
-            value="100.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="TotalCashValue",
-            value="100.00",
-            currency="EUR",
-            modelCode="",
-        ),
-    ]
-    expensive_leg = LegRow(
-        trade_group_id="group_expensive",
-        bracket_role="ENTRY",
-        symbol="AAPL",
-        sec_type="STK",
-        exchange="SMART",
-        account_id="U12345",
-        action="BUY",
-        quantity=1,
-        order_type="LMT",
-        target_price=Decimal("1000.0"),
-        tif="DAY",
-        strategy_name="Test",
-    )
-
-    await _process_and_upsert_group(
-        db=db,
-        interactive_brokers=mock_ib,
-        trade_group_id="group_expensive",
-        raw_legs=[expensive_leg],
-        queue=mock_queue,
-        notifier=mock_notifier,
-        config=mock_config,
-    )
-    assert mock_notifier.send_importer_info.call_args[1]["title"] == "SIZING-FEHLER"
-
-
-@pytest.mark.asyncio
 async def test_upsert_trade_group_legs_updates_existing_created_orders(db) -> None:
     """Verifies that _upsert_trade_group_legs updates existing Created orders in DB."""
     from app.services.csv_reader import LegRow
@@ -1520,15 +1356,6 @@ async def test_fetch_account_balance_metrics_edge_cases() -> None:
     assert metrics.total_cash_value == Decimal("0.0")
 
 
-def test_calculate_downscaled_quantity_edge_cases() -> None:
-    """Verifies calculate_downscaled_quantity edge cases for None price and within-limit allocation."""
-    from app.services.importer import calculate_downscaled_quantity
-
-    assert calculate_downscaled_quantity(50, None, Decimal("1000.0")) == 50
-    assert calculate_downscaled_quantity(50, Decimal("0.0"), Decimal("1000.0")) == 50
-    assert calculate_downscaled_quantity(10, Decimal("100.0"), Decimal("2000.0")) == 10
-
-
 @pytest.mark.asyncio
 async def test_dipbuyer_exit_without_db_entry_on_wednesday(
     tmp_path: Path, mock_config: Config, db
@@ -1553,63 +1380,6 @@ async def test_dipbuyer_exit_without_db_entry_on_wednesday(
 
     async with db.execute("SELECT COUNT(*) FROM orders") as cursor:
         assert (await cursor.fetchone())[0] == 0
-
-
-@pytest.mark.asyncio
-async def test_custom_strategy_limits_in_config(
-    tmp_path: Path, mock_config: Config, db
-) -> None:
-    """Verifies that strategy limits configured in config.strategy_limits are applied."""
-    import dataclasses
-
-    custom_config = dataclasses.replace(
-        mock_config, strategy_limits={"CustomStrategy": 0.10}
-    )
-
-    csv_file = tmp_path / "orders_2026_07_06.csv"
-    csv_content = (
-        "trade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name\n"
-        "400_CustomStrategy_NVDA,ENTRY,NVDA,STK,SMART,U12345,BUY,10,LMT,100.00,DAY,CustomStrategy\n"
-    )
-    csv_file.write_text(csv_content, encoding="utf-8")
-
-    mock_ib = MagicMock()
-    mock_ib.managedAccounts.return_value = ["U12345"]
-    mock_ib.isConnected.return_value = True
-    mock_ib.accountValues.return_value = [
-        AccountValue(
-            account="U12345",
-            tag="NetLiquidation",
-            value="100000.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="AvailableFunds",
-            value="100000.00",
-            currency="EUR",
-            modelCode="",
-        ),
-        AccountValue(
-            account="U12345",
-            tag="TotalCashValue",
-            value="100000.00",
-            currency="EUR",
-            modelCode="",
-        ),
-    ]
-    mock_notifier = MagicMock()
-    mock_queue = asyncio.Queue()
-
-    await run_csv_import(
-        db, mock_ib, csv_file, mock_queue, mock_notifier, custom_config
-    )
-
-    async with db.execute(
-        "SELECT quantity FROM orders WHERE trade_group_id = '400_CustomStrategy_NVDA'"
-    ) as cursor:
-        assert (await cursor.fetchone())["quantity"] == 10
 
 
 @pytest.mark.asyncio

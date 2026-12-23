@@ -12,6 +12,7 @@ import pytest
 from app.core.config import AccountConfig, AppConfig, Config, TelegramConfig, TwsConfig
 from app.core.models import OrderRow
 from app.trading.worker import (
+    WorkerExecutionContext,
     _check_cushion_limit,
     _get_next_non_colliding_order_id,
     _place_and_verify_order,
@@ -49,22 +50,14 @@ def test_config() -> Config:
         log_file_path="data/app.log",
         log_rotation_backup_count=5,
     )
-    account = AccountConfig(
-        default_limit_pct=0.05,
-        margin_multiplier_factor=2.0,
-        sizing_mode="margin_adjusted_capital",
-        max_margin_usage_pct=0.80,
-        min_cushion_pct=0.10,
-    )
+    account = AccountConfig()
     telegram = TelegramConfig(
         bot_token="test_token",
         chat_id="test_chat",
         rate_limit_delay_s=0.0,
         request_timeout_s=10.0,
     )
-    return Config(
-        tws=tws, app=app, account=account, telegram=telegram, strategy_limits={}
-    )
+    return Config(tws=tws, app=app, account=account, telegram=telegram)
 
 
 @pytest.mark.asyncio
@@ -245,59 +238,6 @@ async def test_what_if_limit_exceeded(db, test_config: Config) -> None:
 
 
 @pytest.mark.asyncio
-async def test_margin_utilization_warning(db, test_config: Config) -> None:
-    """Prüft, dass eine Warnung gesendet wird, wenn der Kaufwert das freie Cash übersteigt (Fremdkapitalnutzung)."""
-    await db.execute(
-        """
-        INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, target_price, status)
-        VALUES (-12, 'TG_CASH_WARNING', 'ACC_1', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 100, 'LMT', 150.0, 'Created')
-        """
-    )
-    await db.commit()
-
-    mock_cushion_value = MagicMock()
-    mock_cushion_value.tag = "Cushion"
-    mock_cushion_value.value = "0.20"
-    mock_cushion_value.account = "ACC_1"
-
-    mock_cash_value = MagicMock()
-    mock_cash_value.tag = "TotalCashValue"
-    mock_cash_value.value = "5000.0"
-    mock_cash_value.account = "ACC_1"
-
-    mock_what_if_info = MagicMock()
-    mock_what_if_info.initMarginAfter = "10000.0"
-    mock_what_if_info.maintMarginAfter = "8000.0"
-    mock_what_if_info.equityWithLoanAfter = "100000.0"
-
-    mock_live_trade = MagicMock()
-    mock_live_trade.orderStatus.status = "Submitted"
-
-    mock_ib = MagicMock()
-    mock_ib.accountValues.return_value = [mock_cushion_value, mock_cash_value]
-    mock_ib.whatIfOrderAsync = AsyncMock(return_value=mock_what_if_info)
-    mock_ib.placeOrder.return_value = mock_live_trade
-    mock_ib.client.getReqId.return_value = 102
-    mock_ib.positions.return_value = []
-
-    mock_notifier = MagicMock()
-    mock_notifier.send_margin_utilization_warning = AsyncMock(return_value=True)
-    mock_notifier.send_bracket_order_submitted = AsyncMock(return_value=True)
-
-    await process_trade_group(
-        db, mock_ib, "TG_CASH_WARNING", mock_notifier, test_config
-    )
-
-    mock_notifier.send_margin_utilization_warning.assert_called_once_with(
-        symbol="AAPL",
-        account_id="ACC_1",
-        purchase_value=15000.0,
-        total_cash=5000.0,
-        margin_needed=10000.0,
-    )
-
-
-@pytest.mark.asyncio
 async def test_high_margin_usage_warning(db, test_config: Config) -> None:
     """Prüft, dass eine Warnung gesendet wird, wenn die Margin-Auslastung 50% übersteigt."""
     await db.execute(
@@ -427,13 +367,16 @@ async def test_place_and_verify_order_warning_399(db) -> None:
     mock_notifier.send_message = AsyncMock(return_value=True)
 
     result = await _place_and_verify_order(
-        db=db,
-        interactive_brokers=mock_ib,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=mock_ib,
+            notifier=mock_notifier,
+            config=None,  # type: ignore[arg-type]
+        ),
         contract=MagicMock(),
         ib_order=MagicMock(),
         order_row=order_row,
         tws_order_id=42,
-        notifier=mock_notifier,
     )
 
     assert result is True
@@ -500,13 +443,16 @@ async def test_place_and_verify_order_warning_399_separate_log_entries(db) -> No
     mock_notifier.send_order_failed = AsyncMock()
 
     result = await _place_and_verify_order(
-        db=db,
-        interactive_brokers=mock_ib,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=mock_ib,
+            notifier=mock_notifier,
+            config=None,  # type: ignore[arg-type]
+        ),
         contract=MagicMock(),
         ib_order=MagicMock(),
         order_row=order_row,
         tws_order_id=4242,
-        notifier=mock_notifier,
     )
 
     assert result is True
@@ -563,13 +509,16 @@ async def test_place_and_verify_order_real_error(db) -> None:
     mock_notifier = AsyncMock()
 
     result = await _place_and_verify_order(
-        db=db,
-        interactive_brokers=mock_ib,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=mock_ib,
+            notifier=mock_notifier,
+            config=None,  # type: ignore[arg-type]
+        ),
         contract=MagicMock(),
         ib_order=MagicMock(),
         order_row=order_row,
         tws_order_id=43,
-        notifier=mock_notifier,
     )
 
     assert result is False
@@ -625,13 +574,16 @@ async def test_place_and_verify_order_token_verification_error(db) -> None:
     mock_notifier = AsyncMock()
 
     result = await _place_and_verify_order(
-        db=db,
-        interactive_brokers=mock_ib,
+        context=WorkerExecutionContext(
+            database=db,
+            interactive_brokers=mock_ib,
+            notifier=mock_notifier,
+            config=None,  # type: ignore[arg-type]
+        ),
         contract=MagicMock(),
         ib_order=MagicMock(),
         order_row=order_row,
         tws_order_id=44,
-        notifier=mock_notifier,
     )
 
     assert result is False
@@ -2014,12 +1966,10 @@ async def test_evaluate_margin_warnings_zero_equity() -> None:
         status="Created",
     )
     mock_notifier = MagicMock()
-    mock_notifier.send_margin_utilization_warning = AsyncMock()
     mock_notifier.send_high_margin_usage_warning = AsyncMock()
 
     # Act
     await _evaluate_margin_warnings(
-        interactive_brokers=mock_ib,
         entry_order=order_row,
         init_margin_after=Decimal("500.0"),
         equity_with_loan=Decimal("0.0"),
@@ -2565,13 +2515,15 @@ async def test_handle_whatif_simulation_failure_reauth_followup_error_marks_db_e
         new=AsyncMock(return_value=True),
     ):
         ok, updated_order, state = await _handle_whatif_simulation_failure(
-            db=db,
-            interactive_brokers=mock_ib,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=mock_ib,
+                notifier=mock_notifier,
+                config=test_config,
+            ),
             contract=MagicMock(),
             simulated_order=MagicMock(),
             entry_order=entry_order,
-            config=test_config,
-            notifier=mock_notifier,
             exception=RuntimeError("Reauth required"),
             captured_errors=[
                 (91, 201, "Order rejected - reason: Token verification required")
@@ -2623,13 +2575,15 @@ async def test_handle_whatif_simulation_failure_reauth_expired_returns_cancelled
         new=AsyncMock(return_value=False),
     ):
         ok, updated_order, state = await _handle_whatif_simulation_failure(
-            db=db,
-            interactive_brokers=mock_ib,
+            context=WorkerExecutionContext(
+                database=db,
+                interactive_brokers=mock_ib,
+                notifier=mock_notifier,
+                config=test_config,
+            ),
             contract=MagicMock(),
             simulated_order=MagicMock(),
             entry_order=entry_order,
-            config=test_config,
-            notifier=mock_notifier,
             exception=RuntimeError("Reauth required"),
             captured_errors=[
                 (92, 201, "Order rejected - reason: Token verification required")
