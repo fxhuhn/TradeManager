@@ -507,7 +507,7 @@ async def _process_and_upsert_group(
     current_weekday: int | None = None,
     batch_cash_budget: BatchCashBudget | None = None,
 ) -> bool:
-    """Validiert eine einzelne Gruppe, berechnet das Sizing und speichert sie in der DB."""
+    """Validiert eine einzelne Gruppe, löst Kontrakt/Budget auf und speichert sie in der DB."""
     is_valid, error_message = validate_group(trade_group_id, raw_legs)
     if not is_valid:
         logger.error(
@@ -524,178 +524,36 @@ async def _process_and_upsert_group(
         )
         return False
 
-    entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
+    filtered = await _apply_dipbuyer_weekday_filter(
+        db, interactive_brokers, trade_group_id, raw_legs, current_weekday
+    )
+    if filtered is None:
+        return False
+    raw_legs, entry_leg, strategy = filtered
     first_leg = raw_legs[0]
 
-    # --- ANPASSUNG FÜR DIPBUYER ---
-    # Entries für DipBuyer nur an Montag (0), Dienstag (1) und Donnerstag (3) erlauben
-    strategy = entry_leg.strategy_name if entry_leg else first_leg.strategy_name
-    weekday = (
-        current_weekday if current_weekday is not None else datetime.now().weekday()
+    account_id = resolve_account_id(
+        interactive_brokers,
+        entry_leg.account_id if entry_leg else first_leg.account_id,
     )
-    if (
-        strategy
-        and strategy.lower() == "dipbuyer"
-        and weekday not in DIPBUYER_ALLOWED_WEEKDAYS
-    ):
-        # Entry-Leg entfernen, damit keine neue Position aufgebaut wird
-        raw_legs = [leg for leg in raw_legs if leg.bracket_role != "ENTRY"]
-        entry_leg = None
-        if not raw_legs:
-            logger.info(
-                "Skipping DipBuyer group entirely (no valid legs left after filtering Entry).",
-                trade_group_id=trade_group_id,
-            )
-            return False
+    existing_active_entry = await _fetch_existing_active_entry(
+        db, account_id, trade_group_id
+    )
 
-        # Sicherstellen, dass die verbleibenden Exits keine Short-Positionen erzeugen
-        # Wir prüfen, ob der Entry bereits in der Datenbank existiert (z.B. von Montag/Dienstag/Donnerstag).
-        # Falls nicht, ignorieren wir die Exits komplett.
-        temp_account = first_leg.account_id
-        temp_account = resolve_account_id(interactive_brokers, temp_account)
-        async with db.execute(
-            "SELECT order_id, status FROM orders WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY'",
-            (temp_account, trade_group_id),
-        ) as cursor:
-            row = await cursor.fetchone()
-            if not row or row["status"] in ("Error", "Cancelled"):
-                logger.info(
-                    "Skipping DipBuyer exits because no active ENTRY exists in DB and today is not Mon/Tue/Thu.",
-                    trade_group_id=trade_group_id,
-                    entry_status=row["status"] if row else "None",
-                )
-                return False
-    # ----------------------------------------
-
-    account_id = entry_leg.account_id if entry_leg else first_leg.account_id
-    account_id = resolve_account_id(interactive_brokers, account_id)
-
-    # --- INSTRUMENT- & KONTRAKT-PINNING AUF BESTEHENDEN AKTIVEN/AUSGEFÜHRTEN ENTRY ---
-    # Verhindert, dass EXIT/SL/TP-Orders bei einem Future-Rollover oder Strategie-Wechsel
-    # auf einen anderen Kontrakt (z. B. MNQH7 statt MNQZ6) oder ein anderes Instrument aufgelöst werden.
-    existing_active_entry: aiosqlite.Row | None = None
-    async with db.execute(
-        "SELECT symbol, sec_type, exchange, quantity, status FROM orders "
-        "WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY' LIMIT 1",
-        (account_id, trade_group_id),
-    ) as cursor:
-        existing_row = await cursor.fetchone()
-        if existing_row and existing_row["status"] in (
-            "Submitted",
-            "PreSubmitted",
-            "Filled",
-        ):
-            existing_active_entry = existing_row
-
-    # --- UNIVERSELLE TRANSFORMATION IN CME-FUTURES (z. B. QQQ -> MNQ, SPY -> MES) ---
-    is_future_strategy = config.futures.is_strategy_enabled(strategy)
-    source_symbol = first_leg.symbol.strip().upper()
-    target_future_symbol = config.futures.asset_mapping.get(source_symbol)
-    is_future_transformed = bool(is_future_strategy and target_future_symbol)
-    future_symbol = ""
-
-    if existing_active_entry is not None:
-        pinned_symbol = str(existing_active_entry["symbol"])
-        pinned_sec_type = str(existing_active_entry["sec_type"])
-        pinned_exchange = str(existing_active_entry["exchange"])
-        pinned_quantity = int(existing_active_entry["quantity"])
-        is_future_transformed = pinned_sec_type == "FUT"
-        future_symbol = pinned_symbol
-
-        logger.info(
-            "Pinning trade group legs to existing active/filled ENTRY contract",
-            trade_group_id=trade_group_id,
-            pinned_symbol=pinned_symbol,
-            pinned_sec_type=pinned_sec_type,
-            pinned_exchange=pinned_exchange,
-            pinned_quantity=pinned_quantity,
-            entry_status=existing_active_entry["status"],
-        )
-
-        raw_legs = [
-            dataclasses.replace(
-                leg,
-                symbol=pinned_symbol,
-                sec_type=pinned_sec_type,
-                exchange=pinned_exchange,
-                quantity=pinned_quantity if entry_leg is not None else leg.quantity,
-                tif=(
-                    "DAY"
-                    if is_future_transformed and leg.tif and leg.tif.upper() == "OPG"
-                    else leg.tif
-                ),
-            )
-            for leg in raw_legs
-        ]
-        entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
-        first_leg = raw_legs[0]
-    elif is_future_transformed and target_future_symbol is not None:
-        try:
-            active_contract = await resolve_active_future_contract(
-                interactive_brokers,
-                symbol=target_future_symbol,
-                exchange="CME",
-                min_days_to_expiration=config.futures.min_days_to_expiration,
-            )
-            future_symbol = active_contract.localSymbol
-            if not future_symbol:
-                raise ValueError(
-                    f"Resolved future contract for '{target_future_symbol}' has no localSymbol"
-                )
-        except Exception as resolve_error:
-            logger.error(
-                "Failed to resolve active future contract. Aborting trade group import.",
-                error=str(resolve_error),
-                strategy=strategy,
-                source_symbol=source_symbol,
-                target_future_symbol=target_future_symbol,
-                trade_group_id=trade_group_id,
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Übersprungen (Fail-Closed)",
-                details=(
-                    f"Future-Auflösung für {source_symbol} ➔ {target_future_symbol} an CME "
-                    f"fehlgeschlagen: {resolve_error}. Order-Import abgebrochen."
-                ),
-                emoji="🚨",
-                title="KONTRAKT-AUFLÖSUNG FEHLGESCHLAGEN",
-            )
-            return False
-
-        logger.debug(
-            "Transforming equity order to future contract",
-            trade_group_id=trade_group_id,
-            strategy=strategy,
-            source_symbol=source_symbol,
-            resolved_contract=future_symbol,
-        )
-
-        raw_legs = [
-            dataclasses.replace(
-                leg,
-                symbol=future_symbol,
-                sec_type="FUT",
-                exchange="CME",
-                quantity=1,
-                tif="DAY" if leg.tif and leg.tif.upper() == "OPG" else leg.tif,
-            )
-            for leg in raw_legs
-        ]
-        entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
-        first_leg = raw_legs[0]
-
-        await notifier.send_importer_info(
-            file_name=trade_group_id,
-            status="Future Transformation",
-            details=(
-                f"Strategie '{strategy}' ({source_symbol}) wurde in 1 Kontrakt "
-                f"{target_future_symbol} ({future_symbol}) Future @ CME transformiert. "
-                "Order-Sizing wurde auf 1 Kontrakt fixiert."
-            ),
-            emoji="🔄",
-            title="STRATEGIE-TRANSFORMATION",
-        )
+    resolved_contract = await _resolve_group_contract_legs(
+        interactive_brokers=interactive_brokers,
+        trade_group_id=trade_group_id,
+        raw_legs=raw_legs,
+        entry_leg=entry_leg,
+        strategy=strategy,
+        existing_active_entry=existing_active_entry,
+        notifier=notifier,
+        config=config,
+    )
+    if resolved_contract is None:
+        return False
+    raw_legs, entry_leg, is_future_transformed, future_symbol = resolved_contract
+    first_leg = raw_legs[0]
 
     if existing_active_entry is not None and entry_leg is not None:
         target_quantity = int(existing_active_entry["quantity"])
@@ -703,102 +561,23 @@ async def _process_and_upsert_group(
         target_quantity = 1 if is_future_transformed else first_leg.quantity
 
     if entry_leg and existing_active_entry is None and is_future_transformed:
-        if config.futures.bafin_cash_protection and batch_cash_budget is not None:
-            required_margin = config.futures.get_margin_requirement(future_symbol)
-            if batch_cash_budget.available_futures_cash < required_margin:
-                logger.warning(
-                    "Future trade group skipped due to BaFin cash protection: Insufficient qualifying cash.",
-                    trade_group_id=trade_group_id,
-                    future_symbol=future_symbol,
-                )
-                await notifier.send_importer_info(
-                    file_name=trade_group_id,
-                    status="Übersprungen (BaFin-Cash-Schutz)",
-                    details=(
-                        f"Future-Order {future_symbol} ({strategy}) abgelehnt: Verfügbares Cash "
-                        f"(${float(batch_cash_budget.available_futures_cash):.2f}) reicht nicht für den "
-                        f"erforderlichen Margin-Puffer (${float(required_margin):.2f})."
-                    ),
-                    emoji="🛡️",
-                    title="BAFIN CASH-SCHUTZ",
-                )
-                return False
-
-            batch_cash_budget.available_futures_cash -= required_margin
-            logger.debug(
-                "Allocated cash for future order",
-                trade_group_id=trade_group_id,
-                future_symbol=future_symbol,
-                allocated_margin=float(required_margin),
-                remaining_cash=float(batch_cash_budget.available_futures_cash),
-            )
-
-    if not entry_leg:
-        # 1. Prüfen, ob die Trade-Gruppe bereits final abgewickelt (settled) ist
-        async with db.execute(
-            "SELECT 1 FROM trades_settlement WHERE account_id = ? AND trade_group_id = ?",
-            (account_id, trade_group_id),
-        ) as cursor:
-            if await cursor.fetchone():
-                logger.info(
-                    "Skipping standalone exit: Trade group is already settled.",
-                    trade_group_id=trade_group_id,
-                )
-                await notifier.send_importer_info(
-                    file_name=trade_group_id,
-                    status="Übersprungen",
-                    details=f"Exit-Order für {trade_group_id} übersprungen: Trade-Gruppe ist bereits final abgerechnet.",
-                    emoji="ℹ️",
-                    title="TRADE BEREITS GESCHLOSSEN",
-                )
-                return False
-
-        # Standalone exit: Validate that an ENTRY order exists in DB and is not in Error/Cancelled status
-        async with db.execute(
-            "SELECT order_id, status, quantity FROM orders WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY'",
-            (account_id, trade_group_id),
-        ) as cursor:
-            entry_row = await cursor.fetchone()
-
-        if not entry_row or entry_row["status"] in ("Error", "Cancelled"):
-            entry_status = entry_row["status"] if entry_row else "None"
-            logger.warning(
-                "Skipping standalone exit order: matching ENTRY order does not exist or is in Error/Cancelled status.",
-                trade_group_id=trade_group_id,
-                entry_status=entry_status,
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Übersprungen",
-                details=(
-                    f"Exit-Order übersprungen: Zugehöriger Entry für {trade_group_id} "
-                    f"{'existiert nicht in DB' if not entry_row else f'befindet sich im Status {entry_status}'}."
-                ),
-                emoji="⚠️",
-                title="STANDALONE-EXIT ÜBERSPRUNGEN",
-            )
+        if not await _reserve_bafin_futures_cash(
+            trade_group_id=trade_group_id,
+            future_symbol=future_symbol,
+            strategy=strategy,
+            batch_cash_budget=batch_cash_budget,
+            notifier=notifier,
+            config=config,
+        ):
             return False
 
-        # Align exit quantity with the actual quantity of the existing active ENTRY order in the DB
-        db_entry_quantity = entry_row["quantity"]
-        if db_entry_quantity != target_quantity:
-            logger.info(
-                "Aligning exit quantity with database ENTRY order quantity",
-                trade_group_id=trade_group_id,
-                csv_exit_qty=target_quantity,
-                db_entry_qty=db_entry_quantity,
-            )
-            await notifier.send_importer_info(
-                file_name=trade_group_id,
-                status="Exit-Menge Angepasst",
-                details=(
-                    f"Die Menge der Exit-Order wurde an die tatsächliche ENTRY-Menge in der Datenbank angepasst "
-                    f"(Reduziert von {target_quantity} auf {db_entry_quantity} Stück)."
-                ),
-                emoji="⚖️",
-                title="EXIT-SIZING",
-            )
-            target_quantity = db_entry_quantity
+    if not entry_leg:
+        aligned_quantity = await _validate_and_align_standalone_exit(
+            db, account_id, trade_group_id, target_quantity, notifier
+        )
+        if aligned_quantity is None:
+            return False
+        target_quantity = aligned_quantity
 
     legs = [dataclasses.replace(leg, quantity=target_quantity) for leg in raw_legs]
 
@@ -816,8 +595,318 @@ async def _process_and_upsert_group(
                 error=str(exception),
             )
             return False
-        else:
-            raise
+        raise
+
+
+async def _apply_dipbuyer_weekday_filter(
+    db: aiosqlite.Connection,
+    interactive_brokers: IB,
+    trade_group_id: str,
+    raw_legs: list[LegRow],
+    current_weekday: int | None,
+) -> tuple[list[LegRow], LegRow | None, str | None] | None:
+    """Wendet die DipBuyer-Wochentagsregel (nur Mo/Di/Do für Entries) an."""
+    entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
+    first_leg = raw_legs[0]
+    strategy = entry_leg.strategy_name if entry_leg else first_leg.strategy_name
+    weekday = (
+        current_weekday if current_weekday is not None else datetime.now().weekday()
+    )
+    if not (
+        strategy
+        and strategy.lower() == "dipbuyer"
+        and weekday not in DIPBUYER_ALLOWED_WEEKDAYS
+    ):
+        return raw_legs, entry_leg, strategy
+
+    filtered_legs = [leg for leg in raw_legs if leg.bracket_role != "ENTRY"]
+    if not filtered_legs:
+        logger.info(
+            "Skipping DipBuyer group entirely (no valid legs left after filtering Entry).",
+            trade_group_id=trade_group_id,
+        )
+        return None
+
+    temp_account = resolve_account_id(interactive_brokers, first_leg.account_id)
+    async with db.execute(
+        "SELECT order_id, status FROM orders WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY'",
+        (temp_account, trade_group_id),
+    ) as cursor:
+        row = await cursor.fetchone()
+        if not row or row["status"] in ("Error", "Cancelled"):
+            logger.info(
+                "Skipping DipBuyer exits because no active ENTRY exists in DB and today is not Mon/Tue/Thu.",
+                trade_group_id=trade_group_id,
+                entry_status=row["status"] if row else "None",
+            )
+            return None
+
+    return filtered_legs, None, strategy
+
+
+async def _fetch_existing_active_entry(
+    db: aiosqlite.Connection,
+    account_id: str,
+    trade_group_id: str,
+) -> aiosqlite.Row | None:
+    """Lädt einen bestehenden aktiven oder gefüllten ENTRY für Kontrakt-Pinning."""
+    async with db.execute(
+        "SELECT symbol, sec_type, exchange, quantity, status FROM orders "
+        "WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY' LIMIT 1",
+        (account_id, trade_group_id),
+    ) as cursor:
+        existing_row = await cursor.fetchone()
+        if existing_row and existing_row["status"] in (
+            "Submitted",
+            "PreSubmitted",
+            "Filled",
+        ):
+            return existing_row
+    return None
+
+
+async def _resolve_group_contract_legs(
+    interactive_brokers: IB,
+    trade_group_id: str,
+    raw_legs: list[LegRow],
+    entry_leg: LegRow | None,
+    strategy: str | None,
+    existing_active_entry: aiosqlite.Row | None,
+    notifier: TelegramNotifier,
+    config: Config,
+) -> tuple[list[LegRow], LegRow | None, bool, str] | None:
+    """Pinnt Legs an bestehenden ENTRY oder transformiert sie in CME-Futures."""
+    first_leg = raw_legs[0]
+    is_future_strategy = config.futures.is_strategy_enabled(strategy)
+    source_symbol = first_leg.symbol.strip().upper()
+    target_future_symbol = config.futures.asset_mapping.get(source_symbol)
+    is_future_transformed = bool(is_future_strategy and target_future_symbol)
+
+    if existing_active_entry is not None:
+        pinned_symbol = str(existing_active_entry["symbol"])
+        pinned_sec_type = str(existing_active_entry["sec_type"])
+        pinned_exchange = str(existing_active_entry["exchange"])
+        pinned_quantity = int(existing_active_entry["quantity"])
+        is_pinned_future = pinned_sec_type == "FUT"
+
+        logger.info(
+            "Pinning trade group legs to existing active/filled ENTRY contract",
+            trade_group_id=trade_group_id,
+            pinned_symbol=pinned_symbol,
+            pinned_sec_type=pinned_sec_type,
+            pinned_exchange=pinned_exchange,
+            pinned_quantity=pinned_quantity,
+            entry_status=existing_active_entry["status"],
+        )
+
+        pinned_legs = [
+            dataclasses.replace(
+                leg,
+                symbol=pinned_symbol,
+                sec_type=pinned_sec_type,
+                exchange=pinned_exchange,
+                quantity=pinned_quantity if entry_leg is not None else leg.quantity,
+                tif=(
+                    "DAY"
+                    if is_pinned_future and leg.tif and leg.tif.upper() == "OPG"
+                    else leg.tif
+                ),
+            )
+            for leg in raw_legs
+        ]
+        pinned_entry = next(
+            (leg for leg in pinned_legs if leg.bracket_role == "ENTRY"), None
+        )
+        return pinned_legs, pinned_entry, is_pinned_future, pinned_symbol
+
+    if not (is_future_transformed and target_future_symbol is not None):
+        return raw_legs, entry_leg, False, ""
+
+    try:
+        active_contract = await resolve_active_future_contract(
+            interactive_brokers,
+            symbol=target_future_symbol,
+            exchange="CME",
+            min_days_to_expiration=config.futures.min_days_to_expiration,
+        )
+        future_symbol = active_contract.localSymbol
+        if not future_symbol:
+            raise ValueError(
+                f"Resolved future contract for '{target_future_symbol}' has no localSymbol"
+            )
+    except Exception as resolve_error:
+        logger.error(
+            "Failed to resolve active future contract. Aborting trade group import.",
+            error=str(resolve_error),
+            strategy=strategy,
+            source_symbol=source_symbol,
+            target_future_symbol=target_future_symbol,
+            trade_group_id=trade_group_id,
+        )
+        await notifier.send_importer_info(
+            file_name=trade_group_id,
+            status="Übersprungen (Fail-Closed)",
+            details=(
+                f"Future-Auflösung für {source_symbol} ➔ {target_future_symbol} an CME "
+                f"fehlgeschlagen: {resolve_error}. Order-Import abgebrochen."
+            ),
+            emoji="🚨",
+            title="KONTRAKT-AUFLÖSUNG FEHLGESCHLAGEN",
+        )
+        return None
+
+    logger.debug(
+        "Transforming equity order to future contract",
+        trade_group_id=trade_group_id,
+        strategy=strategy,
+        source_symbol=source_symbol,
+        resolved_contract=future_symbol,
+    )
+
+    future_legs = [
+        dataclasses.replace(
+            leg,
+            symbol=future_symbol,
+            sec_type="FUT",
+            exchange="CME",
+            quantity=1,
+            tif="DAY" if leg.tif and leg.tif.upper() == "OPG" else leg.tif,
+        )
+        for leg in raw_legs
+    ]
+    future_entry = next(
+        (leg for leg in future_legs if leg.bracket_role == "ENTRY"), None
+    )
+
+    await notifier.send_importer_info(
+        file_name=trade_group_id,
+        status="Future Transformation",
+        details=(
+            f"Strategie '{strategy}' ({source_symbol}) wurde in 1 Kontrakt "
+            f"{target_future_symbol} ({future_symbol}) Future @ CME transformiert. "
+            "Order-Sizing wurde auf 1 Kontrakt fixiert."
+        ),
+        emoji="🔄",
+        title="STRATEGIE-TRANSFORMATION",
+    )
+    return future_legs, future_entry, True, future_symbol
+
+
+async def _reserve_bafin_futures_cash(
+    trade_group_id: str,
+    future_symbol: str,
+    strategy: str | None,
+    batch_cash_budget: BatchCashBudget | None,
+    notifier: TelegramNotifier,
+    config: Config,
+) -> bool:
+    """Prüft und reserviert qualifiziertes Futures-Cash gemäß BaFin-Cash-Schutz."""
+    if not (config.futures.bafin_cash_protection and batch_cash_budget is not None):
+        return True
+
+    required_margin = config.futures.get_margin_requirement(future_symbol)
+    if batch_cash_budget.available_futures_cash < required_margin:
+        logger.warning(
+            "Future trade group skipped due to BaFin cash protection: Insufficient qualifying cash.",
+            trade_group_id=trade_group_id,
+            future_symbol=future_symbol,
+        )
+        await notifier.send_importer_info(
+            file_name=trade_group_id,
+            status="Übersprungen (BaFin-Cash-Schutz)",
+            details=(
+                f"Future-Order {future_symbol} ({strategy}) abgelehnt: Verfügbares Cash "
+                f"(${float(batch_cash_budget.available_futures_cash):.2f}) reicht nicht für den "
+                f"erforderlichen Margin-Puffer (${float(required_margin):.2f})."
+            ),
+            emoji="🛡️",
+            title="BAFIN CASH-SCHUTZ",
+        )
+        return False
+
+    batch_cash_budget.available_futures_cash -= required_margin
+    logger.debug(
+        "Allocated cash for future order",
+        trade_group_id=trade_group_id,
+        future_symbol=future_symbol,
+        allocated_margin=float(required_margin),
+        remaining_cash=float(batch_cash_budget.available_futures_cash),
+    )
+    return True
+
+
+async def _validate_and_align_standalone_exit(
+    db: aiosqlite.Connection,
+    account_id: str,
+    trade_group_id: str,
+    target_quantity: int,
+    notifier: TelegramNotifier,
+) -> int | None:
+    """Prüft Standalone-Exits gegen DB-Settlement/ENTRY und gleicht die Stückzahl ab."""
+    async with db.execute(
+        "SELECT 1 FROM trades_settlement WHERE account_id = ? AND trade_group_id = ?",
+        (account_id, trade_group_id),
+    ) as cursor:
+        if await cursor.fetchone():
+            logger.info(
+                "Skipping standalone exit: Trade group is already settled.",
+                trade_group_id=trade_group_id,
+            )
+            await notifier.send_importer_info(
+                file_name=trade_group_id,
+                status="Übersprungen",
+                details=f"Exit-Order für {trade_group_id} übersprungen: Trade-Gruppe ist bereits final abgerechnet.",
+                emoji="ℹ️",
+                title="TRADE BEREITS GESCHLOSSEN",
+            )
+            return None
+
+    async with db.execute(
+        "SELECT order_id, status, quantity FROM orders WHERE account_id = ? AND trade_group_id = ? AND bracket_role = 'ENTRY'",
+        (account_id, trade_group_id),
+    ) as cursor:
+        entry_row = await cursor.fetchone()
+
+    if not entry_row or entry_row["status"] in ("Error", "Cancelled"):
+        entry_status = entry_row["status"] if entry_row else "None"
+        logger.warning(
+            "Skipping standalone exit order: matching ENTRY order does not exist or is in Error/Cancelled status.",
+            trade_group_id=trade_group_id,
+            entry_status=entry_status,
+        )
+        await notifier.send_importer_info(
+            file_name=trade_group_id,
+            status="Übersprungen",
+            details=(
+                f"Exit-Order übersprungen: Zugehöriger Entry für {trade_group_id} "
+                f"{'existiert nicht in DB' if not entry_row else f'befindet sich im Status {entry_status}'}."
+            ),
+            emoji="⚠️",
+            title="STANDALONE-EXIT ÜBERSPRUNGEN",
+        )
+        return None
+
+    db_entry_quantity = int(entry_row["quantity"])
+    if db_entry_quantity != target_quantity:
+        logger.info(
+            "Aligning exit quantity with database ENTRY order quantity",
+            trade_group_id=trade_group_id,
+            csv_exit_qty=target_quantity,
+            db_entry_qty=db_entry_quantity,
+        )
+        await notifier.send_importer_info(
+            file_name=trade_group_id,
+            status="Exit-Menge Angepasst",
+            details=(
+                f"Die Menge der Exit-Order wurde an die tatsächliche ENTRY-Menge in der Datenbank angepasst "
+                f"(Reduziert von {target_quantity} auf {db_entry_quantity} Stück)."
+            ),
+            emoji="⚖️",
+            title="EXIT-SIZING",
+        )
+        return db_entry_quantity
+
+    return target_quantity
 
 
 async def _upsert_trade_group_legs(
