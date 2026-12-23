@@ -569,3 +569,98 @@ def test_match_flex_trades_rejects_mismatched_quantity() -> None:
     # Weil 5 != 22, darf der Trade nicht zugeordnet werden!
     assert len(actions) == 1
     assert actions[0].action_type == "UNMATCHED"
+
+
+def test_match_flex_statement_withholding_tax_and_payment_in_lieu() -> None:
+    """Verifiziert WITHHOLDING_TAX (Long) und PAYMENT_IN_LIEU (Short via Type & Description)."""
+    statement = ParsedFlexStatement(
+        account_id="DU123456",
+        from_date="2026-06-01",
+        to_date="2026-06-30",
+        when_generated="20260630;100000",
+        cash_transactions=(
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                symbol="AAPL",
+                description="AAPL US TAX",
+                date_time="2026-06-15",
+                amount=Decimal("-3.75"),
+                transaction_type="Withholding Tax",
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                symbol="MSFT",
+                description="MSFT US TAX (unmatched)",
+                date_time="2026-06-15",
+                amount=Decimal("-1.50"),
+                transaction_type="Withholding Tax",
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                symbol="SAIC",
+                description="SAIC Payment in Lieu of Dividend",
+                date_time="2026-06-16",
+                amount=Decimal("-12.00"),
+                transaction_type="Dividends",
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                symbol="SAIC",
+                description="SAIC Short PIL",
+                date_time="2026-06-17",
+                amount=Decimal("-5.00"),
+                transaction_type="Payment In Lieu Of Dividends",
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+        ),
+    )
+
+    historical_trades = [
+        HistoricalTradeContext(
+            account_id="DU123456",
+            trade_group_id="TG_LONG_AAPL",
+            symbol="AAPL",
+            action="BUY",
+            quantity=Decimal("10"),
+            entry_date="2026-06-01",
+            exit_date="2026-06-20",
+        ),
+        HistoricalTradeContext(
+            account_id="DU123456",
+            trade_group_id="TG_SHORT_SAIC",
+            symbol="SAIC",
+            action="SELL",
+            quantity=Decimal("20"),
+            entry_date="2026-06-10",
+            exit_date="2026-06-25",
+        ),
+    ]
+
+    rows = match_flex_statement(statement, historical_trades)
+    assert len(rows) == 4
+
+    wht_matched = rows[0]
+    assert wht_matched.category == "WITHHOLDING_TAX"
+    assert wht_matched.trade_group_id == "TG_LONG_AAPL"
+    assert wht_matched.amount == Decimal("-3.75")
+
+    wht_unmatched = rows[1]
+    assert wht_unmatched.category == "WITHHOLDING_TAX"
+    assert wht_unmatched.trade_group_id is None
+
+    pil_via_desc = rows[2]
+    assert pil_via_desc.category == "PAYMENT_IN_LIEU"
+    assert pil_via_desc.trade_group_id == "TG_SHORT_SAIC"
+    assert pil_via_desc.amount == Decimal("-12.00")
+
+    pil_via_type = rows[3]
+    assert pil_via_type.category == "PAYMENT_IN_LIEU"
+    assert pil_via_type.trade_group_id == "TG_SHORT_SAIC"
+    assert pil_via_type.amount == Decimal("-5.00")

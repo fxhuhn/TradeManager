@@ -479,7 +479,14 @@ def match_flex_statement(
         trade_group_id = None
         category: str | None = None
 
-        if "dividend" in tx_type:
+        if "payment in lieu" in tx_type or "payment in lieu" in desc_lower:
+            category = "PAYMENT_IN_LIEU"
+            if symbol:
+                matched = _find_matching_trade(
+                    symbol, clean_date, "SELL", historical_trades
+                )
+                trade_group_id = matched.trade_group_id if matched else None
+        elif "dividend" in tx_type:
             category = "DIVIDEND"
             if symbol:
                 matched = _find_matching_trade(
@@ -491,13 +498,6 @@ def match_flex_statement(
             if symbol:
                 matched = _find_matching_trade(
                     symbol, clean_date, "BUY", historical_trades
-                )
-                trade_group_id = matched.trade_group_id if matched else None
-        elif "payment in lieu" in tx_type or "payment in lieu" in desc_lower:
-            category = "PAYMENT_IN_LIEU"
-            if symbol:
-                matched = _find_matching_trade(
-                    symbol, clean_date, "SELL", historical_trades
                 )
                 trade_group_id = matched.trade_group_id if matched else None
         elif "broker interest paid" in tx_type:
