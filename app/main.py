@@ -34,6 +34,7 @@ from app.services.container_manager import (
     DockerContainerManager,
 )
 from app.services.importer import csv_directory_watcher
+from app.services.market_schedule import MarketScheduleService
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.services.telegram_bot import TelegramCommandListener
 from app.trading.callbacks import TwsCallbacksManager
@@ -176,6 +177,10 @@ class TradingSystemOrchestrator:
         self.callbacks_manager: TwsCallbacksManager | None = None
         self.reconnect_event: asyncio.Event = asyncio.Event()
         self._last_wan_outage_alert_at: datetime | None = None
+        self.market_schedule_service: MarketScheduleService = MarketScheduleService(
+            interactive_brokers=self.interactive_brokers,
+            notifier=self.notifier,
+        )
 
         self.container_manager: DockerContainerManager = (
             container_manager
@@ -454,6 +459,7 @@ class TradingSystemOrchestrator:
                     if self.callbacks_manager is not None
                     else None
                 ),
+                market_schedule_service=self.market_schedule_service,
             )
         )
 
@@ -466,6 +472,7 @@ class TradingSystemOrchestrator:
                 dead_order_threshold_minutes=self.config.app.dead_order_threshold_minutes,
                 max_slippage_percentage=self.config.app.max_slippage_pct,
                 archive_dir=self.root_directory_path / "data" / "orders" / "archive",
+                market_schedule_service=self.market_schedule_service,
             )
         )
 
@@ -613,6 +620,7 @@ class TradingSystemOrchestrator:
         )
         self.interactive_brokers.reqAutoOpenOrders(True)
         logger.info("Triggering recovery run after reconnection...")
+        await self.market_schedule_service.warmup_today()
         await self.run_recovery_callback()
         await self.update_account_metrics_callback()
 
@@ -944,6 +952,7 @@ async def main() -> None:
 
     if is_connected:
         interactive_brokers.reqAutoOpenOrders(True)
+        await orchestrator.market_schedule_service.warmup_today()
         await orchestrator.run_recovery_callback()
         await orchestrator.update_account_metrics_callback()
     else:
@@ -1028,6 +1037,7 @@ def _register_callbacks(
         run_recovery_callback=orchestrator.run_recovery_callback,
         run_reconnect_callback=orchestrator.run_reconnect_callback,
         update_account_metrics_callback=orchestrator.update_account_metrics_callback,
+        market_schedule_service=orchestrator.market_schedule_service,
     )
     orchestrator.callbacks_manager.register_all()
 

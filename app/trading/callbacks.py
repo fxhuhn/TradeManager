@@ -27,6 +27,8 @@ from app.core.config import Config
 from app.core.db import transaction
 from app.core.market_hours import (
     BERLIN_TIMEZONE,
+    MarketScheduleProvider,
+    get_eod_suppression_cutoff_datetime,
     get_market_timezone,
     localize_market_time,
 )
@@ -264,6 +266,7 @@ class TwsCallbacksManager:
         update_account_metrics_callback: (
             Callable[[str], Coroutine[Any, Any, None]] | None
         ) = None,
+        market_schedule_service: MarketScheduleProvider | None = None,
     ) -> None:
         self.db_factory = db_factory
         self.interactive_brokers = interactive_brokers
@@ -274,6 +277,7 @@ class TwsCallbacksManager:
         self.run_recovery_callback = run_recovery_callback
         self.run_reconnect_callback = run_reconnect_callback
         self.update_account_metrics_callback = update_account_metrics_callback
+        self.market_schedule_service = market_schedule_service
         self._order_locks: dict[int, asyncio.Lock] = {}
         self._broker_connected: bool = True
         self._broker_disconnected_since: datetime | None = None
@@ -844,9 +848,16 @@ class TwsCallbacksManager:
 
     def _is_cancellation_eod_or_expired(self, symbol: str | None, reason: str) -> bool:
         """Prüft, ob ein Stornierungsgrund auf regulären Marktschluss oder GTD zurückzuführen ist."""
+        cached_schedule = (
+            self.market_schedule_service.get_cached_schedule(symbol)
+            if (symbol and self.market_schedule_service is not None)
+            else None
+        )
         is_near_close = self._is_near_or_after_market_close(symbol)
         is_gtd_expired = (
-            is_past_loc_gtd_cutoff(symbol) if (symbol and is_near_close) else False
+            is_past_loc_gtd_cutoff(symbol, session_schedule=cached_schedule)
+            if (symbol and is_near_close)
+            else False
         )
         is_eod_oca = self._is_eod_or_oca_reason(reason)
         return is_near_close or is_gtd_expired or is_eod_oca
@@ -1926,9 +1937,8 @@ class TwsCallbacksManager:
                 close_price=close_price,
             )
 
-    @staticmethod
     def _is_near_or_after_market_close(
-        symbol: str | None, current_time: datetime | None = None
+        self, symbol: str | None, current_time: datetime | None = None
     ) -> bool:
         """Überprüft, ob der aktuelle Zeitpunkt nahe oder nach dem regulären Marktschluss liegt."""
         target_timezone = get_market_timezone(symbol)
@@ -1936,6 +1946,20 @@ class TwsCallbacksManager:
             current_time if current_time is not None else datetime.now(target_timezone)
         )
         now_local = localize_market_time(symbol, reference_time)
+        cached_schedule = (
+            self.market_schedule_service.get_cached_schedule(
+                symbol, target_date=now_local.date()
+            )
+            if (symbol and self.market_schedule_service is not None)
+            else None
+        )
+        if cached_schedule is not None:
+            if cached_schedule.is_closed:
+                return True
+            dynamic_cutoff = get_eod_suppression_cutoff_datetime(cached_schedule)
+            if dynamic_cutoff is not None:
+                return now_local >= dynamic_cutoff.astimezone(target_timezone)
+
         if target_timezone == BERLIN_TIMEZONE:
             # Deutscher Markt (Xetra) schließt um 17:30 Uhr Berlin-Zeit (Cutoff 17:15)
             market_close = now_local.replace(

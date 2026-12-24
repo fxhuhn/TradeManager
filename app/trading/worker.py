@@ -25,6 +25,7 @@ from app.core.logging_setup import (
     TAG_ORDER_REJECT,
     TAG_REAUTH_WAIT,
 )
+from app.core.market_hours import MarketScheduleProvider, MarketSessionSchedule
 from app.core.models import OrderRow, order_row_from_db_row
 from app.services.notifier import (
     BracketOrderDict,
@@ -65,6 +66,20 @@ class WorkerExecutionContext:
     interactive_brokers: IB
     notifier: TelegramNotifier
     config: Config
+    market_schedule_service: MarketScheduleProvider | None = None
+
+
+async def _resolve_order_session_schedule(
+    market_schedule_service: MarketScheduleProvider | None,
+    order_row: OrderRow,
+) -> MarketSessionSchedule | None:
+    """Ermittelt optional den tagesaktuellen Handelszeiten-Plan für eine Order."""
+    if market_schedule_service is None:
+        return None
+    return await market_schedule_service.get_effective_schedule_for_order(
+        order_row.symbol,
+        order_row.sec_type,
+    )
 
 
 def _format_submitted_orders_summary(
@@ -150,6 +165,7 @@ async def execution_worker(
     config: Config,
     is_broker_connected: Callable[[], bool] | None = None,
     broker_connected_event: asyncio.Event | None = None,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> None:
     """
     Asynchroner Execution Worker (Hintergrunddienst).
@@ -174,23 +190,23 @@ async def execution_worker(
 
             db = await db_factory()
             try:
+                process_kwargs: dict[str, Any] = {}
                 if (
                     is_broker_connected is not None
                     or broker_connected_event is not None
                 ):
-                    await process_trade_group(
-                        db,
-                        interactive_brokers,
-                        trade_group_id,
-                        notifier,
-                        config,
-                        is_broker_connected=is_broker_connected,
-                        broker_connected_event=broker_connected_event,
-                    )
-                else:
-                    await process_trade_group(
-                        db, interactive_brokers, trade_group_id, notifier, config
-                    )
+                    process_kwargs["is_broker_connected"] = is_broker_connected
+                    process_kwargs["broker_connected_event"] = broker_connected_event
+                if market_schedule_service is not None:
+                    process_kwargs["market_schedule_service"] = market_schedule_service
+                await process_trade_group(
+                    db,
+                    interactive_brokers,
+                    trade_group_id,
+                    notifier,
+                    config,
+                    **process_kwargs,
+                )
             finally:
                 await db.close()
 
@@ -298,6 +314,7 @@ async def _ensure_entry_order_submitted(
             context.config,
             placed_orders,
             is_broker_connected=is_broker_connected,
+            market_schedule_service=context.market_schedule_service,
         )
         if not updated_entry or updated_entry.status in ("Error", "Cancelled"):
             logger.warning(
@@ -342,6 +359,7 @@ async def process_trade_group(
     config: Config,
     is_broker_connected: Callable[[], bool] | None = None,
     broker_connected_event: asyncio.Event | None = None,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> None:
     """
     Verarbeitet eine einzelne Trade-Gruppe aus der Queue.
@@ -374,6 +392,7 @@ async def process_trade_group(
             interactive_brokers=interactive_brokers,
             notifier=notifier,
             config=config,
+            market_schedule_service=market_schedule_service,
         )
 
         validated_entry = await _ensure_entry_order_submitted(
@@ -557,6 +576,7 @@ async def handle_reauthorization_wait(
     config: Config,
     notifier: TelegramNotifier,
     slice_sleep_s: float = 10.0,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> bool:
     """
     Pausiert die Order-Ausführung bei einer Reautorisierungs-/Token-Anforderung von IBKR.
@@ -597,7 +617,14 @@ async def handle_reauthorization_wait(
     reauth_interval = float(config.app.reauth_check_interval_s)
 
     while True:
-        if is_market_closed_for_symbol(entry_order.symbol):
+        is_closed_now = (
+            is_market_closed_for_symbol(
+                entry_order.symbol, session_schedule=session_schedule
+            )
+            if session_schedule is not None
+            else is_market_closed_for_symbol(entry_order.symbol)
+        )
+        if is_closed_now:
             logger.warning(
                 "Market closed for symbol while waiting for reauthorization. Cancelling orders.",
                 symbol=entry_order.symbol,
@@ -621,7 +648,14 @@ async def handle_reauthorization_wait(
             await asyncio.sleep(step_sleep)
             elapsed += step_sleep
 
-            if is_market_closed_for_symbol(entry_order.symbol):
+            is_closed_slice = (
+                is_market_closed_for_symbol(
+                    entry_order.symbol, session_schedule=session_schedule
+                )
+                if session_schedule is not None
+                else is_market_closed_for_symbol(entry_order.symbol)
+            )
+            if is_closed_slice:
                 logger.warning(
                     "Market closed during reauth interval slice. Cancelling orders.",
                     symbol=entry_order.symbol,
@@ -989,6 +1023,7 @@ async def _verify_margin_and_cushion(
     entry_order: OrderRow,
     config: Config,
     notifier: TelegramNotifier,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> tuple[bool, OrderRow]:
     """Führt die What-If Simulation und Cushion-Checks aus."""
     passed_cushion, entry_order, cushion_percentage = await _check_cushion_limit(
@@ -998,7 +1033,10 @@ async def _verify_margin_and_cushion(
         return False, entry_order
 
     contract = make_contract_for_order(entry_order)
-    simulated_order = build_order(entry_order)
+    session_schedule = await _resolve_order_session_schedule(
+        market_schedule_service, entry_order
+    )
+    simulated_order = build_order(entry_order, session_schedule=session_schedule)
     whatif_timeout_s = _get_whatif_timeout_s(config)
     captured_errors: list[tuple[int, int, str]] = []
 
@@ -1017,6 +1055,7 @@ async def _verify_margin_and_cushion(
                 interactive_brokers=interactive_brokers,
                 notifier=notifier,
                 config=config,
+                market_schedule_service=market_schedule_service,
             ),
             contract=contract,
             simulated_order=simulated_order,
@@ -1113,6 +1152,7 @@ async def _transmit_entry_order(
     config: Config,
     placed_orders: list[OrderRow],
     is_broker_connected: Callable[[], bool] | None = None,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> OrderRow | None:
     """Weist dem Entry eine TWS Order-ID zu, aktualisiert die DB und übermittelt an TWS."""
     async with ORDER_ID_LOCK:
@@ -1126,7 +1166,10 @@ async def _transmit_entry_order(
     )
 
     contract = make_contract_for_order(entry_order)
-    ib_entry_order = build_order(entry_order)
+    session_schedule = await _resolve_order_session_schedule(
+        market_schedule_service, entry_order
+    )
+    ib_entry_order = build_order(entry_order, session_schedule=session_schedule)
 
     # Den tatsächlich an TWS übermittelten (tick-gerundeten) Preis in OrderRow und DB synchronisieren
     transmitted_price = extract_transmitted_price(ib_entry_order)
@@ -1152,6 +1195,7 @@ async def _transmit_entry_order(
             interactive_brokers=interactive_brokers,
             notifier=notifier,
             config=config,
+            market_schedule_service=market_schedule_service,
         ),
         contract=contract,
         ib_order=ib_entry_order,
@@ -1183,10 +1227,16 @@ async def _process_entry_order(
     config: Config,
     placed_orders: list[OrderRow],
     is_broker_connected: Callable[[], bool] | None = None,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> OrderRow | None:
     """Valideiert Cushion und Margin, weist dem Entry eine TWS Order-ID zu und übermittelt an TWS."""
     success, entry_order = await _verify_margin_and_cushion(
-        db, interactive_brokers, entry_order, config, notifier
+        db,
+        interactive_brokers,
+        entry_order,
+        config,
+        notifier,
+        market_schedule_service=market_schedule_service,
     )
     if not success:
         return entry_order
@@ -1200,6 +1250,7 @@ async def _process_entry_order(
         config,
         placed_orders,
         is_broker_connected=is_broker_connected,
+        market_schedule_service=market_schedule_service,
     )
 
 
@@ -1264,12 +1315,11 @@ async def _process_child_orders(
 
 
 async def _apply_loc_gtd_guard(
-    db: aiosqlite.Connection,
+    context: WorkerExecutionContext,
     child: OrderRow,
     sibling_orders: Sequence[OrderRow],
     tws_order_id: int,
     ib_child_order: Order,
-    notifier: TelegramNotifier,
 ) -> tuple[bool, OrderRow]:
     """
     Checks and applies GTD cutoff expiration for LMT child orders when an LOC/MOC sibling exists.
@@ -1280,32 +1330,40 @@ async def _apply_loc_gtd_guard(
     if not should_apply_loc_gtd(child, sibling_orders):
         return True, child
 
-    if is_past_loc_gtd_cutoff(child.symbol):
+    session_schedule = await _resolve_order_session_schedule(
+        context.market_schedule_service, child
+    )
+    cutoff_string = compute_loc_gtd_cutoff(
+        child.symbol, session_schedule=session_schedule
+    )
+
+    if is_past_loc_gtd_cutoff(child.symbol, session_schedule=session_schedule):
         logger.warning(
             "Skipping LMT exit transmission: LOC GTD cutoff already passed",
             order_id=tws_order_id,
             trade_group_id=child.trade_group_id,
             symbol=child.symbol,
+            cutoff=cutoff_string,
         )
         child = dataclasses.replace(child, status="Cancelled")
-        async with transaction(db):
-            await db.execute(
+        async with transaction(context.database):
+            await context.database.execute(
                 "UPDATE orders SET status = 'Cancelled' WHERE order_id = ?",
                 (tws_order_id,),
             )
-        await notifier.send_message(
+        cutoff_display = cutoff_string[9:14] if len(cutoff_string) >= 14 else "15:48"
+        await context.notifier.send_message(
             f"⚠️ <b>LMT-EXIT ÜBERSPRINGEN (Cut-Off erreicht)</b> | <code>{child.symbol}</code>\n"
             f"├─ <b>Order-ID:</b> <code>{tws_order_id}</code>\n"
             f"├─ <b>Status:</b> Cancelled (nicht übermittelt)\n"
-            f"└─ <b>Grund:</b> 15:48 Verfall für LMT erreicht. LOC-Schwester sichert Glattstellung."
+            f"└─ <b>Grund:</b> {cutoff_display} Verfall für LMT erreicht. LOC-Schwester sichert Glattstellung."
         )
         return False, child
 
-    cutoff_string = compute_loc_gtd_cutoff(child.symbol)
     ib_child_order.tif = "GTD"
     ib_child_order.goodTillDate = cutoff_string
     child = dataclasses.replace(child, tif="GTD")
-    await _sync_transmitted_tif_to_db(db, tws_order_id, "GTD")
+    await _sync_transmitted_tif_to_db(context.database, tws_order_id, "GTD")
     logger.info(
         "Configured GTD expiry for LMT child order due to LOC/MOC sibling",
         order_id=tws_order_id,
@@ -1405,7 +1463,10 @@ async def _place_single_child_order(
     )
 
     contract = make_contract_for_order(child)
-    ib_child_order = build_order(child)
+    session_schedule = await _resolve_order_session_schedule(
+        context.market_schedule_service, child
+    )
+    ib_child_order = build_order(child, session_schedule=session_schedule)
 
     # Den tatsächlich an TWS übermittelten (tick-gerundeten) Preis in OrderRow und DB synchronisieren
     transmitted_price = extract_transmitted_price(ib_child_order)
@@ -1420,7 +1481,7 @@ async def _place_single_child_order(
         await _sync_transmitted_price_to_db(db, tws_order_id, transmitted_price)
 
     can_proceed, child = await _apply_loc_gtd_guard(
-        db, child, sibling_orders, tws_order_id, ib_child_order, notifier
+        context, child, sibling_orders, tws_order_id, ib_child_order
     )
     if not can_proceed:
         return False, child

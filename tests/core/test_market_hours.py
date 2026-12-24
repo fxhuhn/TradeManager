@@ -1,14 +1,26 @@
-"""Unit-Tests für app.core.market_hours (Börsen-Zeitzonen, Edge Cases & Mutation-Guards)."""
+"""Unit-Tests für app.core.market_hours (Börsen-Zeitzonen, IBKR liquidHours & Early-Close-Guards)."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 
 import pytest
 
 from app.core.market_hours import (
     BERLIN_TIMEZONE,
+    CME_TIMEZONE,
     NEW_YORK_TIMEZONE,
+    MarketSessionSchedule,
+    combine_future_effective_schedule,
+    get_default_market_session,
+    get_deterministic_us_early_close,
+    get_eod_suppression_cutoff_datetime,
+    get_future_moc_activation_datetime,
+    get_loc_gtd_cutoff_datetime,
+    get_market_key_for_symbol,
     get_market_timezone,
     localize_market_time,
+    merge_ibkr_with_early_close_guard,
+    normalize_ibkr_timezone,
+    parse_ibkr_liquid_hours,
 )
 
 
@@ -137,3 +149,157 @@ def test_localize_market_time_uses_live_clock_fallback_when_none(
 
     assert localized.tzinfo == expected_timezone
     assert before <= localized.astimezone(UTC) <= after
+
+
+def test_normalize_ibkr_timezone_aliases_and_fallback() -> None:
+    """Verifies IBKR timezone aliases and pure fallback flag without side effects."""
+    resolved_et, used_fb_et = normalize_ibkr_timezone("US/Eastern", CME_TIMEZONE)
+    assert resolved_et == NEW_YORK_TIMEZONE
+    assert used_fb_et is False
+
+    resolved_ct, used_fb_ct = normalize_ibkr_timezone(
+        "CST (Central Standard Time)", NEW_YORK_TIMEZONE
+    )
+    assert resolved_ct == CME_TIMEZONE
+    assert used_fb_ct is False
+
+    resolved_de, used_fb_de = normalize_ibkr_timezone("MET", NEW_YORK_TIMEZONE)
+    assert resolved_de == BERLIN_TIMEZONE
+    assert used_fb_de is False
+
+    resolved_unknown, used_fb_unknown = normalize_ibkr_timezone(
+        "INVALID/ZONE", NEW_YORK_TIMEZONE
+    )
+    assert resolved_unknown == NEW_YORK_TIMEZONE
+    assert used_fb_unknown is True
+
+
+def test_get_deterministic_us_early_close_all_three_holidays() -> None:
+    """Verifies July 3 (Tue-Fri July 4 only), Black Friday, and Dec 24 weekday rules."""
+    # Christmas Eve 2026 (Thursday) -> 13:00 ET
+    assert get_deterministic_us_early_close(date(2026, 12, 24)) == time(13, 0)
+    # Christmas Eve 2028 (Sunday) -> None (weekend)
+    assert get_deterministic_us_early_close(date(2028, 12, 24)) is None
+
+    # Black Friday 2026 (Nov 27, day after 4th Thursday Nov 26) -> 13:00 ET
+    assert get_deterministic_us_early_close(date(2026, 11, 27)) == time(13, 0)
+    assert get_deterministic_us_early_close(date(2026, 11, 20)) is None
+
+    # July 3, 2025 (July 4 is Friday) -> 13:00 ET
+    assert get_deterministic_us_early_close(date(2025, 7, 3)) == time(13, 0)
+    # July 3, 2026 (July 4 is Saturday -> July 3 is observed full holiday, not early close)
+    assert get_deterministic_us_early_close(date(2026, 7, 3)) is None
+
+
+def test_parse_ibkr_liquid_hours_early_close_and_closed() -> None:
+    """Verifies parsing of IBKR liquidHours for Early Close and CLOSED days."""
+    liquid_hours = "20261224:0930-20261224:1300;20261225:CLOSED"
+
+    schedule_eve, tz_fb = parse_ibkr_liquid_hours(
+        market="US_EQUITY",
+        liquid_hours=liquid_hours,
+        time_zone_id="US/Eastern",
+        target_date=date(2026, 12, 24),
+    )
+    assert tz_fb is False
+    assert schedule_eve is not None
+    assert schedule_eve.is_closed is False
+    assert schedule_eve.is_early_close is True
+    assert schedule_eve.rth_open == datetime(
+        2026, 12, 24, 9, 30, tzinfo=NEW_YORK_TIMEZONE
+    )
+    assert schedule_eve.rth_close == datetime(
+        2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE
+    )
+
+    schedule_xmas, _ = parse_ibkr_liquid_hours(
+        market="US_EQUITY",
+        liquid_hours=liquid_hours,
+        time_zone_id="US/Eastern",
+        target_date=date(2026, 12, 25),
+    )
+    assert schedule_xmas is not None
+    assert schedule_xmas.is_closed is True
+    assert schedule_xmas.rth_close is None
+
+
+def test_parse_ibkr_liquid_hours_ignores_cme_evening_reopen_segment() -> None:
+    """Verifies multi-segment CME hours select the RTH daytime session, not 17:00 reopen."""
+    liquid_hours = "20261224:0830-20261224:1215,20261224:1700-20261224:2359"
+    schedule, _ = parse_ibkr_liquid_hours(
+        market="CME_EQUITY_INDEX",
+        liquid_hours=liquid_hours,
+        time_zone_id="US/Central",
+        target_date=date(2026, 12, 24),
+    )
+    assert schedule is not None
+    assert schedule.is_early_close is True
+    assert schedule.rth_close == datetime(2026, 12, 24, 12, 15, tzinfo=CME_TIMEZONE)
+
+
+def test_merge_ibkr_with_early_close_guard_tightens_stale_ibkr_close() -> None:
+    """If IBKR mistakenly reports 16:00 ET on Dec 24, deterministic guard tightens to 13:00 ET."""
+    stale_ibkr = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 12, 24, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 16, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=False,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    merged = merge_ibkr_with_early_close_guard(
+        "US_EQUITY", stale_ibkr, date(2026, 12, 24)
+    )
+    assert merged.source == "IBKR_PLUS_GUARD"
+    assert merged.is_early_close is True
+    assert merged.rth_close == datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE)
+
+
+def test_combine_future_effective_schedule_takes_min_of_etf_and_cme() -> None:
+    """On Dec 24, SPY closes 13:00 ET (12:00 CT) while CME halts 12:15 CT -> effective 12:00 CT."""
+    us_schedule = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 12, 24, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=True,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    cme_schedule = MarketSessionSchedule(
+        market="CME_EQUITY_INDEX",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/Chicago",
+        rth_open=datetime(2026, 12, 24, 8, 30, tzinfo=CME_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 12, 15, tzinfo=CME_TIMEZONE),
+        is_early_close=True,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    effective = combine_future_effective_schedule(us_schedule, cme_schedule)
+    assert effective.is_closed is False
+    assert effective.is_early_close is True
+    assert effective.rth_close == datetime(2026, 12, 24, 12, 0, tzinfo=CME_TIMEZONE)
+    assert get_future_moc_activation_datetime(effective) == datetime(
+        2026, 12, 24, 11, 59, tzinfo=CME_TIMEZONE
+    )
+    assert get_loc_gtd_cutoff_datetime(us_schedule) == datetime(
+        2026, 12, 24, 12, 48, tzinfo=NEW_YORK_TIMEZONE
+    )
+    assert get_eod_suppression_cutoff_datetime(us_schedule) == datetime(
+        2026, 12, 24, 12, 45, tzinfo=NEW_YORK_TIMEZONE
+    )
+
+
+def test_get_market_key_for_symbol_and_default_weekend() -> None:
+    """Verifies symbol-to-market mapping and weekend CLOSED fallback."""
+    assert get_market_key_for_symbol("MESZ6", "FUT") == "CME_EQUITY_INDEX"
+    assert get_market_key_for_symbol("SAP.DE", "STK") == "XETRA"
+    assert get_market_key_for_symbol("AAPL", "STK") == "US_EQUITY"
+
+    saturday = get_default_market_session("US_EQUITY", date(2026, 12, 26))
+    assert saturday.is_closed is True
+    assert get_loc_gtd_cutoff_datetime(saturday) is None

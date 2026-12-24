@@ -19,7 +19,11 @@ import structlog
 from ib_async import IB
 
 from app.core.config import Config
-from app.core.market_hours import NEW_YORK_TIMEZONE
+from app.core.market_hours import (
+    NEW_YORK_TIMEZONE,
+    MarketScheduleProvider,
+    MarketSessionSchedule,
+)
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.recovery import run_recovery
 
@@ -45,6 +49,7 @@ async def alert_watcher(
     dead_order_threshold_minutes: int = 15,
     max_slippage_percentage: float = 0.01,
     archive_dir: Path | None = None,
+    market_schedule_service: MarketScheduleProvider | None = None,
 ) -> None:
     """
     Asynchroner Alert-Watcher-Hauptloop (Hintergrunddienst).
@@ -60,11 +65,20 @@ async def alert_watcher(
 
     while True:
         try:
+            us_schedule = (
+                await market_schedule_service.get_schedule("US_EQUITY")
+                if market_schedule_service is not None
+                else None
+            )
             db = await db_factory()
             try:
                 # 1. Dead Order Check
                 await check_dead_orders(
-                    db, notifier, state, dead_order_threshold_minutes
+                    db,
+                    notifier,
+                    state,
+                    dead_order_threshold_minutes,
+                    session_schedule=us_schedule,
                 )
                 # 2. Hohe Slippage Check
                 await check_high_slippage(db, notifier, state, max_slippage_percentage)
@@ -137,6 +151,7 @@ async def check_dead_orders(
     state: "AlertState",
     threshold_minutes: int = 15,
     current_time: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> None:
     """
     Prüft, ob Orders im Status 'Submitted' hängen, deren Übermittlungszeitpunkt
@@ -152,16 +167,26 @@ async def check_dead_orders(
     else:
         current_time_new_york = current_time.astimezone(new_york_timezone)
 
-    # 1. Keine Prüfung am Wochenende
+    # 1. Keine Prüfung am Wochenende oder an Börsenfeiertagen (CLOSED)
     if current_time_new_york.weekday() >= 5:
         return
+    if session_schedule is not None and session_schedule.is_closed:
+        return
 
-    market_open_today = current_time_new_york.replace(
-        hour=9, minute=30, second=0, microsecond=0
-    )
-    market_close_today = current_time_new_york.replace(
-        hour=16, minute=0, second=0, microsecond=0
-    )
+    if (
+        session_schedule is not None
+        and session_schedule.rth_open is not None
+        and session_schedule.rth_close is not None
+    ):
+        market_open_today = session_schedule.rth_open.astimezone(new_york_timezone)
+        market_close_today = session_schedule.rth_close.astimezone(new_york_timezone)
+    else:
+        market_open_today = current_time_new_york.replace(
+            hour=9, minute=30, second=0, microsecond=0
+        )
+        market_close_today = current_time_new_york.replace(
+            hour=16, minute=0, second=0, microsecond=0
+        )
     # Erweitere das Überwachungsfenster um 30 Minuten, damit MOC-Orders nach
     # Börsenschluss (16:00 Uhr) geprüft werden können.
     extended_close_today = market_close_today + timedelta(minutes=30)

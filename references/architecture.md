@@ -179,6 +179,7 @@ Mapping model classes in [app/core/models.py](app/core/models.py) are immutable 
 
 ### 3.1 Dataclass Definitions
 - `LegRow`: Direct representation of an imported CSV record row.
+- `MarketSessionSchedule`: Immutable daily RTH open/close, early-close, and holiday schedule for a market anchor (`US_EQUITY`, `CME_EQUITY_INDEX`, `XETRA`).
 - `BatchCashBudget`: In-memory allocation tracker for qualifying futures cash under BaFin rules.
 - `OrderRow`: Database-backed model representing a discrete order leg.
 - `ExecutionRow`: Logged record of an executed trade fill received from TWS.
@@ -245,7 +246,7 @@ The lifecycle status changes of a trade group's order are stateful and governed 
   * **`PendingCancel`**: Ephemeral in-flight transition state. Acknowledged and logged; `perm_id` updated if missing. Does not overwrite persistent SQLite `status` (preserving CHECK constraint) and does not fire failure alerts.
   * **Status Monotonicity**: Once an order reaches `PreSubmitted`, subsequent delayed `Submitted` or `PendingSubmit` callbacks are ignored and will not regress the order state.
   * **`perm_id` Preservation**: Status updates in callbacks and recovery use `COALESCE(NULLIF(?, 0), perm_id)` so a confirmed `perm_id > 0` can never be overwritten by `0`.
-  * **EOD & GTD Cancellation Suppression**: Cancellations occurring within 15 minutes of market close (from 15:45 US/Eastern or 17:15 Europe/Berlin) or after GTD cutoff (`is_past_loc_gtd_cutoff`) are recognized as regular expiration events; error alerts to Telegram are suppressed.
+  * **EOD & GTD Cancellation Suppression**: Cancellations occurring within 15 minutes of effective market close (`rth_close - 15 min`, dynamically adjusted on early-close days such as `12:45 US/Eastern` instead of `15:45 US/Eastern`) or after the dynamic GTD cutoff (`rth_close - 12 min`, via `is_past_loc_gtd_cutoff`) are recognized as regular expiration events; error alerts to Telegram are suppressed.
 
 
 ---

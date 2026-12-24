@@ -11,7 +11,11 @@ from datetime import datetime
 from enum import Enum, auto
 from typing import Any
 
-from app.core.market_hours import BERLIN_TIMEZONE, localize_market_time
+from app.core.market_hours import (
+    BERLIN_TIMEZONE,
+    MarketSessionSchedule,
+    localize_market_time,
+)
 
 _SHORT_LOCATE_REJECTED_ORDER_IDS: set[int] = set()
 _MAX_TRACKED_SHORT_LOCATE_IDS = 5000
@@ -241,22 +245,32 @@ def is_trade_pre_market_held(
 
 
 def is_market_closed_for_symbol(
-    symbol: str, current_time: datetime | None = None
+    symbol: str,
+    current_time: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> bool:
     """
     Überprüft zeitzonengenau, ob der reguläre Marktschluss für ein Wertpapier erreicht ist.
 
     - Deutsche Aktien (Suffix '.DE'): XETRA schließt um 17:30 Uhr Berlin-Zeit.
     - US-Aktien (Standard): NASDAQ/NYSE schließt um 16:00 Uhr New York-Zeit (22:00 Uhr Berlin-Zeit).
+    - Bei übergebenem `session_schedule` werden Early-Close- und Feiertage (`is_closed`) berücksichtigt.
 
     Args:
         symbol: Ticker-Symbol des Wertpapiers (z. B. 'AAPL' oder 'SXRV.DE').
         current_time: Optionaler Referenzzeitpunkt (für Tests). Falls None, wird datetime.now() verwendet.
+        session_schedule: Optionaler tagesaktueller Handelszeiten-Plan.
 
     Returns:
-        True, wenn der aktuelle Zeitpunkt gleich oder nach dem regulären Marktschluss liegt.
+        True, wenn der Markt geschlossen ist oder der aktuelle Zeitpunkt gleich/nach Marktschluss liegt.
     """
     now_local = localize_market_time(symbol, current_time)
+    if session_schedule is not None:
+        if session_schedule.is_closed or session_schedule.rth_close is None:
+            return True
+        market_close = session_schedule.rth_close.astimezone(now_local.tzinfo)
+        return now_local >= market_close
+
     if now_local.tzinfo == BERLIN_TIMEZONE:
         market_close = now_local.replace(hour=17, minute=30, second=0, microsecond=0)
     else:

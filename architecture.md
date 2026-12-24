@@ -395,6 +395,26 @@ This section provides a detailed reference of all public classes and functions i
 - `main` (Function): CLI entrypoint for flex query synchronization.
 
 ### 4.28 Module: `app.core.market_hours`
+- `MarketSessionSchedule` (Class): Immutable dataclass representing a market's daily RTH open/close, early-close, and holiday state.
+- `MarketScheduleProvider` (Class): Protocol abstraction for retrieving daily market session schedules (DIP).
 - `get_market_timezone` (Function): Resolves the authoritative exchange timezone (`Europe/Berlin` for `.DE` symbols, otherwise `America/New_York`).
+- `get_market_key_for_symbol` (Function): Maps a symbol and security type to its canonical market anchor (`US_EQUITY`, `CME_EQUITY_INDEX`, or `XETRA`).
+- `get_timezone_for_market` (Function): Returns the canonical IANA timezone for a `MarketKey`.
 - `localize_market_time` (Function): Localizes a `datetime` (or current clock time if `None`) into the symbol's exchange timezone.
+- `normalize_ibkr_timezone` (Function): Purely normalizes IBKR `timeZoneId` strings to IANA `ZoneInfo` objects without side effects.
+- `get_deterministic_us_early_close` (Function): Pure calendar rule returning `13:00` US/Eastern for the 3 recurring US half-days (July 3, Black Friday, Dec 24).
+- `get_default_market_session` (Function): Constructs the deterministic default `MarketSessionSchedule` including the US early-close guard.
+- `parse_ibkr_liquid_hours` (Function): Pure parser extracting daily RTH open/close or `CLOSED` status from IBKR `liquidHours`.
+- `merge_ibkr_with_early_close_guard` (Function): Combines IBKR schedule data with the deterministic early-close safety net (`min(ibkr_close, guard_close)`).
+- `combine_future_effective_schedule` (Function): Computes the effective CME future close as `min(us_etf_close_central, cme_close_central)`.
+- `get_future_moc_activation_datetime` (Function): Computes the Future MOC/LOC activation time (`rth_close - 1 min` in `America/Chicago`).
+- `get_loc_gtd_cutoff_datetime` (Function): Computes the STK LMT-GTD cutoff (`rth_close - 12 min`).
+- `get_eod_suppression_cutoff_datetime` (Function): Computes the EOD cancellation suppression and LOC anomaly window (`rth_close - 15 min`).
+
+### 4.29 Module: `app.services.market_schedule`
+- `MarketScheduleService` (Class): Imperative Shell service querying IBKR `reqContractDetailsAsync` once per market and trading day, caching schedules, and dispatching Telegram alerts on early-close or holiday sessions.
+  - `warmup_today` (Method): Preloads daily schedules for `US_EQUITY` and `CME_EQUITY_INDEX` (leaving `XETRA` strictly lazy).
+  - `get_schedule` (Method): Fetches or returns the cached `MarketSessionSchedule` for a given market and date.
+  - `get_effective_schedule_for_order` (Method): Resolves the effective schedule for an order (combining US ETF and CME closes for `FUT`).
+  - `get_cached_schedule` (Method): Non-blocking synchronous cache lookup for TWS callbacks.
 

@@ -847,6 +847,7 @@ async def test_main_function_execution_flow(
     mock_orchestrator.graceful_shutdown = AsyncMock()
     mock_orchestrator.run_recovery_callback = AsyncMock()
     mock_orchestrator.update_account_metrics_callback = AsyncMock()
+    mock_orchestrator.market_schedule_service.warmup_today = AsyncMock()
 
     with (
         patch("app.main._initialize_config_and_logging", return_value=test_config),

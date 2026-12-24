@@ -9,7 +9,6 @@ from collections.abc import Sequence
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Final
-from zoneinfo import ZoneInfo
 
 import structlog
 from ib_async import (
@@ -22,7 +21,14 @@ from ib_async import (
     TimeCondition,
 )
 
-from app.core.market_hours import BERLIN_TIMEZONE, localize_market_time
+from app.core.market_hours import (
+    BERLIN_TIMEZONE,
+    CME_TIMEZONE,
+    MarketSessionSchedule,
+    get_future_moc_activation_datetime,
+    get_loc_gtd_cutoff_datetime,
+    localize_market_time,
+)
 from app.core.models import OrderRow
 
 logger = structlog.get_logger()
@@ -46,8 +52,6 @@ FUTURE_TO_ETF_PREFIX: Final[dict[str, str]] = {
     "M2K": "IWM",
     "MYM": "DIA",
 }
-
-CME_TIMEZONE: Final[ZoneInfo] = ZoneInfo("America/Chicago")
 
 _CME_RTH_CLOSE_HOUR: Final[int] = 15
 _CME_RTH_CLOSE_MINUTE: Final[int] = 0
@@ -367,10 +371,53 @@ def round_to_tick(price: Decimal | float, tick_size: Decimal | float) -> Decimal
     ) * tick_decimal
 
 
+def _resolve_future_session_bounds(
+    current_time: datetime,
+    session_schedule: MarketSessionSchedule | None,
+) -> tuple[datetime, datetime, datetime]:
+    """Ermittelt (rth_open, rth_close, loc_activation) in CME_TIMEZONE."""
+    default_open = current_time.replace(
+        hour=_CME_RTH_OPEN_HOUR,
+        minute=_CME_RTH_OPEN_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    default_close = current_time.replace(
+        hour=_CME_RTH_CLOSE_HOUR,
+        minute=_CME_RTH_CLOSE_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    default_activation = current_time.replace(
+        hour=_CME_LOC_ACTIVATION_HOUR,
+        minute=_CME_LOC_ACTIVATION_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    if (
+        session_schedule is None
+        or session_schedule.is_closed
+        or session_schedule.rth_close is None
+    ):
+        return default_open, default_close, default_activation
+
+    rth_close = session_schedule.rth_close.astimezone(CME_TIMEZONE)
+    loc_activation = (
+        get_future_moc_activation_datetime(session_schedule) or default_activation
+    )
+    rth_open = (
+        session_schedule.rth_open.astimezone(CME_TIMEZONE)
+        if session_schedule.rth_open is not None
+        else default_open
+    )
+    return rth_open, rth_close, loc_activation
+
+
 def _build_future_time_window(
     raw_order_type: str,
     today_string: str,
     current_time: datetime,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> tuple[str | None, TimeCondition | None]:
     """Ermittelt goodAfterTime und TimeCondition für eine CME-Future-Order.
 
@@ -379,63 +426,41 @@ def _build_future_time_window(
     """
     good_after_time: str | None = None
     time_condition: TimeCondition | None = None
-    rth_close = current_time.replace(
-        hour=_CME_RTH_CLOSE_HOUR,
-        minute=_CME_RTH_CLOSE_MINUTE,
-        second=0,
-        microsecond=0,
+    rth_open, rth_close, loc_activation = _resolve_future_session_bounds(
+        current_time, session_schedule
+    )
+    rth_open_str = f"{today_string} {rth_open.strftime('%H:%M:%S')} US/Central"
+    rth_close_str = f"{today_string} {rth_close.strftime('%H:%M:%S')} US/Central"
+    loc_activation_str = (
+        f"{today_string} {loc_activation.strftime('%H:%M:%S')} US/Central"
     )
 
     if raw_order_type == "MOC":
-        loc_activation = current_time.replace(
-            hour=_CME_LOC_ACTIVATION_HOUR,
-            minute=_CME_LOC_ACTIVATION_MINUTE,
-            second=0,
-            microsecond=0,
-        )
         if current_time < loc_activation:
-            good_after_time = f"{today_string} 14:59:00 US/Central"
+            good_after_time = loc_activation_str
         # Bewusst KEINE TimeCondition(isMore=False) bei MOC: ohne PriceCondition
-        # hängt eine isolierte TimeCondition(<= 15:00) bei IBKR dauerhaft in PreSubmitted.
+        # hängt eine isolierte TimeCondition(<= RTH-Close) bei IBKR dauerhaft in PreSubmitted.
     elif raw_order_type == "LOC":
-        loc_activation = current_time.replace(
-            hour=_CME_LOC_ACTIVATION_HOUR,
-            minute=_CME_LOC_ACTIVATION_MINUTE,
-            second=0,
-            microsecond=0,
-        )
         if current_time < loc_activation:
-            good_after_time = f"{today_string} 14:59:00 US/Central"
+            good_after_time = loc_activation_str
 
         if current_time < rth_close:
             time_condition = TimeCondition()
-            time_condition.isMore = False  # Gültig bis zum Ende der RTH (15:00 Central)
-            time_condition.time = f"{today_string} 15:00:00 US/Central"
+            time_condition.isMore = False
+            time_condition.time = rth_close_str
             time_condition.conjunction = "a"
     elif raw_order_type in ("LMT", "STP"):
-        rth_open = current_time.replace(
-            hour=_CME_RTH_OPEN_HOUR,
-            minute=_CME_RTH_OPEN_MINUTE,
-            second=0,
-            microsecond=0,
-        )
         if current_time < rth_open:
-            good_after_time = f"{today_string} 08:30:00 US/Central"
+            good_after_time = rth_open_str
 
         if current_time < rth_close:
             time_condition = TimeCondition()
-            time_condition.isMore = False  # Gültig bis zum Ende der RTH (15:00 Central)
-            time_condition.time = f"{today_string} 15:00:00 US/Central"
+            time_condition.isMore = False
+            time_condition.time = rth_close_str
             time_condition.conjunction = "a"
     elif raw_order_type == "MKT":
-        rth_open = current_time.replace(
-            hour=_CME_RTH_OPEN_HOUR,
-            minute=_CME_RTH_OPEN_MINUTE,
-            second=0,
-            microsecond=0,
-        )
         if current_time < rth_open:
-            good_after_time = f"{today_string} 08:30:00 US/Central"
+            good_after_time = rth_open_str
 
     return good_after_time, time_condition
 
@@ -484,6 +509,7 @@ def apply_conditioned_future_order(
     order_row: OrderRow,
     today_string: str,
     now: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> None:
     """Wendet die universellen Handelszeit- und Preistrigger-Bedingungen für Future-Orders an.
 
@@ -500,7 +526,10 @@ def apply_conditioned_future_order(
     current_time = now if now is not None else datetime.now(CME_TIMEZONE)
 
     good_after_time, time_condition = _build_future_time_window(
-        raw_order_type, today_string, current_time
+        raw_order_type,
+        today_string,
+        current_time,
+        session_schedule=session_schedule,
     )
     if good_after_time:
         order.goodAfterTime = good_after_time
@@ -556,7 +585,11 @@ def _configure_oca_group(order: Order, order_row: OrderRow) -> None:
         order.ocaType = _OCA_TYPE_CANCEL_ALL
 
 
-def build_order(order_row: OrderRow, now: datetime | None = None) -> Order:
+def build_order(
+    order_row: OrderRow,
+    now: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
+) -> Order:
     """Konstruiert ein ib_async Order-Objekt aus den DB-Orderzeilen.
 
     Berücksichtigt Order-Typen und OCA-Konfigurationen für Stop-Loss (SL) und Take-Profit (TP).
@@ -576,7 +609,13 @@ def build_order(order_row: OrderRow, now: datetime | None = None) -> Order:
     if order_row.sec_type == "FUT":
         ref_time = now if now is not None else datetime.now(CME_TIMEZONE)
         today_string = ref_time.strftime("%Y%m%d")
-        apply_conditioned_future_order(order, order_row, today_string, now=ref_time)
+        apply_conditioned_future_order(
+            order,
+            order_row,
+            today_string,
+            now=ref_time,
+            session_schedule=session_schedule,
+        )
 
         # Defensive Härtung für alle Futures: CME Globex unterstützt kein OPG
         if (order_row.tif or "").upper() == "OPG":
@@ -647,13 +686,16 @@ def should_apply_loc_gtd(child: OrderRow, sibling_orders: Sequence[OrderRow]) ->
 
 
 def _calculate_loc_gtd_cutoff_datetime(
-    symbol: str, reference_time: datetime | None = None
+    symbol: str,
+    reference_time: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
 ) -> tuple[datetime, datetime, str]:
     """Berechnet den GTD-Cutoff-Zeitpunkt sowie den aktuellen Referenzzeitpunkt in der Zielzeitzone.
 
     Args:
         symbol: Das Ticker-Symbol des Wertpapiers.
         reference_time: Optionaler Referenzzeitpunkt (für Tests). Falls None, wird die aktuelle Zeit verwendet.
+        session_schedule: Optionaler tagesaktueller Handelszeiten-Plan (z. B. für Early Close).
 
     Returns:
         Ein Tupel aus (now_in_target_tz, cutoff_datetime, timezone_name).
@@ -668,6 +710,19 @@ def _calculate_loc_gtd_cutoff_datetime(
         cutoff_minute = _US_GTD_CUTOFF_MINUTE
         timezone_name = "US/Eastern"
 
+    if (
+        session_schedule is not None
+        and not session_schedule.is_closed
+        and session_schedule.rth_close is not None
+    ):
+        dynamic_cutoff = get_loc_gtd_cutoff_datetime(session_schedule)
+        if dynamic_cutoff is not None and now_in_target_tz.tzinfo is not None:
+            return (
+                now_in_target_tz,
+                dynamic_cutoff.astimezone(now_in_target_tz.tzinfo),
+                timezone_name,
+            )
+
     cutoff_datetime = now_in_target_tz.replace(
         hour=cutoff_hour,
         minute=cutoff_minute,
@@ -677,39 +732,52 @@ def _calculate_loc_gtd_cutoff_datetime(
     return now_in_target_tz, cutoff_datetime, timezone_name
 
 
-def compute_loc_gtd_cutoff(symbol: str, reference_time: datetime | None = None) -> str:
+def compute_loc_gtd_cutoff(
+    symbol: str,
+    reference_time: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
+) -> str:
     """Berechnet den Good-Till-Date (GTD) Verfallszeitpunkt für Limit-Exit-Orders.
 
-    Setzt den Verfallszeitpunkt auf 12 Minuten vor regulärem Marktschluss
-    (2 Minuten Sicherheitsabstand vor dem harten 15:50 US/Eastern Cut-Off der Börse).
+    Setzt den Verfallszeitpunkt auf 12 Minuten vor dem jeweiligen Marktschluss
+    (2 Minuten Sicherheitsabstand vor dem harten Cut-Off der Börse, z. B. 15:50 ET
+    an regulären Tagen oder 12:50 ET an US-Early-Close-Tagen).
 
-    - US-Märkte (Standard): 15:48:00 US/Eastern
+    - US-Märkte (Standard): 15:48:00 US/Eastern (Early Close: 12:48:00 US/Eastern)
     - Deutsche Märkte (Suffix '.DE'): 17:18:00 Europe/Berlin
 
     Args:
         symbol: Das Ticker-Symbol des Wertpapiers.
         reference_time: Optionaler Referenzzeitpunkt (für Tests). Falls None, wird die aktuelle Zeit verwendet.
+        session_schedule: Optionaler tagesaktueller Handelszeiten-Plan.
 
     Returns:
         Formatierter TWS API GTD-String: 'YYYYMMDD HH:mm:ss {TZ}' (z. B. '20260910 15:48:00 US/Eastern').
     """
     _, cutoff_datetime, timezone_name = _calculate_loc_gtd_cutoff_datetime(
-        symbol, reference_time
+        symbol, reference_time, session_schedule=session_schedule
     )
     return f"{cutoff_datetime.strftime('%Y%m%d %H:%M:%S')} {timezone_name}"
 
 
-def is_past_loc_gtd_cutoff(symbol: str, current_time: datetime | None = None) -> bool:
+def is_past_loc_gtd_cutoff(
+    symbol: str,
+    current_time: datetime | None = None,
+    session_schedule: MarketSessionSchedule | None = None,
+) -> bool:
     """Prüft, ob der GTD-Verfallszeitpunkt für ein Symbol bereits erreicht oder überschritten ist.
 
     Args:
         symbol: Das Ticker-Symbol des Wertpapiers.
         current_time: Optionaler Referenzzeitpunkt (für Tests). Falls None, wird die aktuelle Zeit verwendet.
+        session_schedule: Optionaler tagesaktueller Handelszeiten-Plan.
 
     Returns:
-        True, wenn der aktuelle Zeitpunkt gleich oder nach dem GTD-Cutoff liegt.
+        True, wenn der Markt geschlossen ist oder der GTD-Cutoff erreicht/überschritten wurde.
     """
+    if session_schedule is not None and session_schedule.is_closed:
+        return True
     now_in_target_tz, cutoff_datetime, _ = _calculate_loc_gtd_cutoff_datetime(
-        symbol, current_time
+        symbol, current_time, session_schedule=session_schedule
     )
     return now_in_target_tz >= cutoff_datetime
