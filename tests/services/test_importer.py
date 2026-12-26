@@ -2012,3 +2012,105 @@ async def test_process_and_upsert_group_reraises_unexpected_value_error(
             notifier=mock_notifier,
             config=mock_config,
         )
+
+
+@pytest.mark.asyncio
+async def test_disabled_strategy_skips_new_entry_and_bracket_without_db_entry(
+    tmp_path: Path, mock_config: Config, db
+) -> None:
+    """Verifies disabled strategies skip new ENTRY and bracket groups without active DB ENTRY, while allowing other strategies."""
+    # Arrange
+    import dataclasses
+
+    config_with_disabled = dataclasses.replace(
+        mock_config,
+        app=dataclasses.replace(
+            mock_config.app,
+            disabled_strategies=("turnovertiming_0.5",),
+        ),
+    )
+    csv_file = tmp_path / "orders_2026_07_09.csv"
+    csv_content = (
+        "trade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name\n"
+        "954_TurnoverTiming_0.5_MU,ENTRY,MU,STK,SMART,U19605236,BUY,2,LMT,1069.81,DAY,TurnoverTiming_0.5\n"
+        "955_TurnoverTiming_0.5_NVDA,ENTRY,NVDA,STK,SMART,U19605236,BUY,5,LMT,120.00,DAY,TurnoverTiming_0.5\n"
+        "955_TurnoverTiming_0.5_NVDA,EXIT,NVDA,STK,SMART,U19605236,SELL,5,LMT,130.00,DAY,TurnoverTiming_0.5\n"
+        "956_Momentum_AAPL,ENTRY,AAPL,STK,SMART,U19605236,BUY,10,LMT,200.00,DAY,Momentum\n"
+    )
+    csv_file.write_text(csv_content, encoding="utf-8")
+
+    mock_ib = MagicMock()
+    mock_ib.managedAccounts.return_value = ["U19605236"]
+    mock_ib.isConnected.return_value = True
+    mock_notifier = MagicMock()
+    mock_notifier.send_importer_info = AsyncMock()
+    mock_queue: asyncio.Queue[str] = asyncio.Queue()
+
+    # Act
+    imported_ids = await run_csv_import(
+        db, mock_ib, csv_file, mock_queue, mock_notifier, config_with_disabled
+    )
+
+    # Assert
+    assert imported_ids == ["956_Momentum_AAPL"]
+    async with db.execute(
+        "SELECT trade_group_id, bracket_role, strategy_name FROM orders"
+    ) as cursor:
+        rows = await cursor.fetchall()
+        assert len(rows) == 1
+        assert rows[0]["trade_group_id"] == "956_Momentum_AAPL"
+        assert rows[0]["bracket_role"] == "ENTRY"
+        assert rows[0]["strategy_name"] == "Momentum"
+
+
+@pytest.mark.asyncio
+async def test_disabled_strategy_allows_exit_for_existing_filled_entry(
+    tmp_path: Path, mock_config: Config, db
+) -> None:
+    """Verifies disabled strategies still allow EXIT legs for trade groups with an active/filled ENTRY in DB."""
+    # Arrange
+    import dataclasses
+
+    config_with_disabled = dataclasses.replace(
+        mock_config,
+        app=dataclasses.replace(
+            mock_config.app,
+            disabled_strategies=("turnovertiming_0.5",),
+        ),
+    )
+    await db.execute(
+        """
+        INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, target_price, tif, strategy_name, status)
+        VALUES (701, '954_TurnoverTiming_0.5_MU', 'U19605236', 'ENTRY', 'MU', 'STK', 'SMART', 'BUY', 2, 'LMT', '1069.81', 'DAY', 'TurnoverTiming_0.5', 'Filled')
+        """
+    )
+    await db.commit()
+
+    csv_file = tmp_path / "orders_2026_07_09.csv"
+    csv_content = (
+        "trade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name\n"
+        "954_TurnoverTiming_0.5_MU,EXIT,MU,STK,SMART,U19605236,SELL,2,LMT,1100.00,DAY,TurnoverTiming_0.5\n"
+    )
+    csv_file.write_text(csv_content, encoding="utf-8")
+
+    mock_ib = MagicMock()
+    mock_ib.managedAccounts.return_value = ["U19605236"]
+    mock_ib.isConnected.return_value = True
+    mock_notifier = MagicMock()
+    mock_notifier.send_importer_info = AsyncMock()
+    mock_queue: asyncio.Queue[str] = asyncio.Queue()
+
+    # Act
+    imported_ids = await run_csv_import(
+        db, mock_ib, csv_file, mock_queue, mock_notifier, config_with_disabled
+    )
+
+    # Assert
+    assert imported_ids == ["954_TurnoverTiming_0.5_MU"]
+    async with db.execute(
+        "SELECT bracket_role, status, quantity FROM orders WHERE trade_group_id = '954_TurnoverTiming_0.5_MU' AND bracket_role = 'EXIT'"
+    ) as cursor:
+        exit_row = await cursor.fetchone()
+        assert exit_row is not None
+        assert exit_row["status"] == "Created"
+        assert exit_row["quantity"] == 2

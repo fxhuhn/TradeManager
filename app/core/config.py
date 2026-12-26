@@ -54,6 +54,13 @@ class AppConfig:
     db_backup_interval_s: int = 86400
     reauth_check_interval_s: int = 1800
     max_slippage_pct: float = 0.01
+    disabled_strategies: tuple[str, ...] = field(default_factory=tuple)
+
+    def is_strategy_disabled(self, strategy_name: str | None) -> bool:
+        """Prüft, ob eine Strategie für neue Entries deaktiviert ist."""
+        if not strategy_name:
+            return False
+        return strategy_name.strip().lower() in self.disabled_strategies
 
 
 @dataclass(frozen=True)
@@ -254,6 +261,15 @@ def _parse_tws_config(
 
 
 def _parse_app_config(app_data: dict[str, object]) -> AppConfig:
+    raw_disabled_strategies = app_data.get("disabled_strategies")
+    disabled_strategies: list[str] = []
+    if isinstance(raw_disabled_strategies, list):
+        disabled_strategies = [
+            str(item).strip().lower()
+            for item in raw_disabled_strategies
+            if str(item).strip()
+        ]
+
     return AppConfig(
         max_retries=_to_int(app_data.get("max_retries"), 3),
         order_rate_limit_s=_to_float(app_data.get("order_rate_limit_s"), 0.02),
@@ -274,6 +290,7 @@ def _parse_app_config(app_data: dict[str, object]) -> AppConfig:
         db_backup_interval_s=_to_int(app_data.get("db_backup_interval_s"), 86400),
         reauth_check_interval_s=_to_int(app_data.get("reauth_check_interval_s"), 1800),
         max_slippage_pct=_to_float(app_data.get("max_slippage_pct"), 0.01),
+        disabled_strategies=tuple(disabled_strategies),
     )
 
 

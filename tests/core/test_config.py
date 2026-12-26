@@ -378,3 +378,29 @@ def test_config_parsing_future_multipliers(tmp_path: Path) -> None:
         assert config.futures.get_multiplier("MESZ6") == Decimal("5.0")
         assert config.futures.get_multiplier("CUSTOM1") == Decimal("10.0")
         assert config.futures.get_multiplier("UNMAPPED") == Decimal("1.5")
+
+
+def test_config_parsing_disabled_strategies(tmp_path: Path) -> None:
+    """Verifies that [app] disabled_strategies is parsed, normalized, and matched case-insensitively."""
+    # Arrange
+    config_content = """
+    [tws]
+    host = "127.0.0.1"
+
+    [app]
+    disabled_strategies = ["TurnoverTiming_0.5", "  SomeOther  ", ""]
+    """
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(config_content, encoding="utf-8")
+
+    # Act
+    config = load_config(tmp_path)
+
+    # Assert
+    assert config.app.disabled_strategies == ("turnovertiming_0.5", "someother")
+    assert config.app.is_strategy_disabled("TurnoverTiming_0.5") is True
+    assert config.app.is_strategy_disabled("  turnovertiming_0.5 ") is True
+    assert config.app.is_strategy_disabled("SOMEOTHER") is True
+    assert config.app.is_strategy_disabled("DipBuyer") is False
+    assert config.app.is_strategy_disabled("") is False
+    assert config.app.is_strategy_disabled(None) is False

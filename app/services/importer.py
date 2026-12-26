@@ -524,8 +524,8 @@ async def _process_and_upsert_group(
         )
         return False
 
-    filtered = await _apply_dipbuyer_weekday_filter(
-        db, interactive_brokers, trade_group_id, raw_legs, current_weekday
+    filtered = await _apply_strategy_entry_filter(
+        db, interactive_brokers, trade_group_id, raw_legs, current_weekday, config
     )
     if filtered is None:
         return False
@@ -598,32 +598,42 @@ async def _process_and_upsert_group(
         raise
 
 
-async def _apply_dipbuyer_weekday_filter(
+async def _apply_strategy_entry_filter(
     db: aiosqlite.Connection,
     interactive_brokers: IB,
     trade_group_id: str,
     raw_legs: list[LegRow],
     current_weekday: int | None,
+    config: Config,
 ) -> tuple[list[LegRow], LegRow | None, str | None] | None:
-    """Wendet die DipBuyer-Wochentagsregel (nur Mo/Di/Do für Entries) an."""
+    """Filtert ENTRY-Legs für deaktivierte Strategien sowie die DipBuyer-Wochentagsregel (nur Mo/Di/Do)."""
     entry_leg = next((leg for leg in raw_legs if leg.bracket_role == "ENTRY"), None)
     first_leg = raw_legs[0]
     strategy = entry_leg.strategy_name if entry_leg else first_leg.strategy_name
     weekday = (
         current_weekday if current_weekday is not None else datetime.now().weekday()
     )
-    if not (
+    is_disabled_strategy = config.app.is_strategy_disabled(strategy)
+    is_dipbuyer_blocked = bool(
         strategy
         and strategy.lower() == "dipbuyer"
         and weekday not in DIPBUYER_ALLOWED_WEEKDAYS
-    ):
+    )
+    if not (is_disabled_strategy or is_dipbuyer_blocked):
         return raw_legs, entry_leg, strategy
 
+    filter_reason = (
+        "strategy is disabled in config"
+        if is_disabled_strategy
+        else "today is not Mon/Tue/Thu"
+    )
     filtered_legs = [leg for leg in raw_legs if leg.bracket_role != "ENTRY"]
     if not filtered_legs:
         logger.info(
-            "Skipping DipBuyer group entirely (no valid legs left after filtering Entry).",
+            "Skipping trade group entirely (no valid legs left after filtering Entry).",
             trade_group_id=trade_group_id,
+            strategy=strategy,
+            reason=filter_reason,
         )
         return None
 
@@ -635,8 +645,10 @@ async def _apply_dipbuyer_weekday_filter(
         row = await cursor.fetchone()
         if not row or row["status"] in ("Error", "Cancelled"):
             logger.info(
-                "Skipping DipBuyer exits because no active ENTRY exists in DB and today is not Mon/Tue/Thu.",
+                "Skipping exit legs because no active ENTRY exists in DB and new entries are filtered.",
                 trade_group_id=trade_group_id,
+                strategy=strategy,
+                reason=filter_reason,
                 entry_status=row["status"] if row else "None",
             )
             return None

@@ -115,6 +115,10 @@ reauth_check_interval_s = 1800
 # Maximale tolerierte nachteilige Slippage als Dezimalanteil (0.01 = 1 %), ab der ein Warn-Alert ausgelöst wird.
 max_slippage_pct = 0.01
 
+# Liste von Strategienamen (case-insensitive), für die neue ENTRY-Orders beim CSV-Import
+# übersprungen werden (z. B. ["TurnoverTiming_0.5"]). Bestehende EXIT-Orders laufen weiter.
+disabled_strategies = []
+
 
 # -----------------------------------------------------------------------------
 # 3. KONTO- & RISIKOMANAGEMENT ([account])

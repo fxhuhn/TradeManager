@@ -122,7 +122,8 @@ This section provides a detailed reference of all public classes and functions i
 
 ### 4.1 Module: `app.core.config`
 - `TwsConfig` (Class): Configuration for connection to Interactive Brokers TWS/Gateway.
-- `AppConfig` (Class): Application-level settings such as loop intervals and thresholds.
+- `AppConfig` (Class): Application-level settings such as loop intervals, thresholds, and disabled strategies.
+  - `is_strategy_disabled` (Method): Evaluates whether a strategy is disabled for new entry orders (case-insensitive).
 - `AccountConfig` (Class): Account limits, margins, and cushion thresholds.
 - `TelegramConfig` (Class): Telegram credentials and target chat settings.
 - `FuturesConfig` (Class): Configuration for automatic signal transformation into CME futures.
