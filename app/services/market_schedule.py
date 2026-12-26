@@ -311,6 +311,10 @@ class MarketScheduleService:
         schedule: MarketSessionSchedule,
     ) -> None:
         """Loggt Sonder-Handelstage und sendet einmal täglich einen Telegram-Hinweis."""
+        # Reguläre Wochenenden (Sa/So) sind kein meldepflichtiger Börsenfeiertag
+        if schedule.is_closed and schedule.trade_date.weekday() >= 5:
+            return
+
         if not (
             schedule.is_early_close
             or schedule.is_closed

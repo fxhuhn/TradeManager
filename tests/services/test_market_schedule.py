@@ -121,3 +121,37 @@ async def test_disconnected_ibkr_falls_back_to_deterministic_early_close() -> No
     assert schedule.is_early_close is True
     assert schedule.rth_close == datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE)
     mock_ib.reqContractDetailsAsync.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_weekend_closed_suppresses_telegram_holiday_alert_while_weekday_holiday_notifies() -> (
+    None
+):
+    """Saturday/Sunday CLOSED must NOT send Telegram holiday alerts; weekday holidays MUST."""
+    mock_ib = MagicMock()
+    mock_ib.isConnected.return_value = True
+    mock_ib.reqContractDetailsAsync = AsyncMock(
+        return_value=[
+            _make_contract_details(
+                "20261225:CLOSED;20261226:CLOSED;20261227:CLOSED",
+                "US/Eastern",
+            )
+        ]
+    )
+    mock_notifier = MagicMock()
+    mock_notifier.is_active = True
+    mock_notifier.send_message = AsyncMock(return_value=True)
+
+    service = MarketScheduleService(mock_ib, notifier=mock_notifier)
+
+    # Saturday 2026-12-26 & Sunday 2026-12-27 -> closed, but NO Telegram alert
+    saturday = await service.get_schedule("US_EQUITY", target_date=date(2026, 12, 26))
+    sunday = await service.get_schedule("US_EQUITY", target_date=date(2026, 12, 27))
+    assert saturday.is_closed is True
+    assert sunday.is_closed is True
+    mock_notifier.send_message.assert_not_awaited()
+
+    # Friday 2026-12-25 (Christmas Day, weekday) -> closed AND Telegram alert sent
+    friday = await service.get_schedule("US_EQUITY", target_date=date(2026, 12, 25))
+    assert friday.is_closed is True
+    assert mock_notifier.send_message.await_count == 1
