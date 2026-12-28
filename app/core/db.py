@@ -221,3 +221,14 @@ async def run_db_backup(db_path: Path) -> None:
             database_path=str(db_path),
             error=str(exception),
         )
+
+
+async def get_next_temp_id(db: aiosqlite.Connection) -> int:
+    """Generiert eine neue negative temporäre order_id zur Vermeidung von TWS-ID-Kollisionen."""
+    async with db.execute(
+        "SELECT MIN(order_id) FROM orders WHERE order_id < 0"
+    ) as cursor:
+        row = await cursor.fetchone()
+        if row and row[0] is not None and row[0] < 0:
+            return int(row[0]) - 1
+        return -1

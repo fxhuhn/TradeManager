@@ -765,11 +765,9 @@ async def test_reconcile_orders_created_status_and_has_live_position(db) -> None
 async def test_reconcile_broker_positions_skips_negative_qty_and_decrements_temp_id(
     db,
 ) -> None:
-    """Verifies reconcile_broker_positions skips zero/negative positions and _get_next_recovery_temp_id decrements properly."""
-    from app.trading.recovery import (
-        _get_next_recovery_temp_id,
-        reconcile_broker_positions,
-    )
+    """Verifies reconcile_broker_positions skips zero/negative positions and get_next_temp_id decrements properly."""
+    from app.core.db import get_next_temp_id
+    from app.trading.recovery import reconcile_broker_positions
 
     # Insert existing negative order_id
     await db.execute(
@@ -780,7 +778,7 @@ async def test_reconcile_broker_positions_skips_negative_qty_and_decrements_temp
     )
     await db.commit()
 
-    next_id = await _get_next_recovery_temp_id(db)
+    next_id = await get_next_temp_id(db)
     assert next_id == -6
 
     # Position with 0 quantity

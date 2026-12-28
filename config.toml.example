@@ -206,17 +206,3 @@ MES = 2000.0                       # CME Micro E-mini S&P 500 Future (Margin-Puf
 M2K = 2000.0                       # CME Micro E-mini Russell 2000 Future
 MYM = 2000.0                       # CME Micro E-mini Dow Jones Future
 default_margin = 3500.0            # Fallback für ungemappte Futures
-
-# -----------------------------------------------------------------------------
-# 9. FUTURE KONTRAKT-MULTIPLIKATOREN ([future_multipliers])
-# -----------------------------------------------------------------------------
-[future_multipliers]
-MES = 5.0                          # CME Micro E-mini S&P 500 ($5 pro Indexpunkt)
-MNQ = 2.0                          # CME Micro E-mini Nasdaq-100 ($2 pro Indexpunkt)
-M2K = 5.0                          # CME Micro E-mini Russell 2000 ($5 pro Indexpunkt)
-MYM = 0.5                          # CME Micro E-mini Dow Jones ($0.50 pro Indexpunkt)
-ES = 50.0                          # CME E-mini S&P 500 ($50 pro Indexpunkt)
-NQ = 20.0                          # CME E-mini Nasdaq-100 ($20 pro Indexpunkt)
-RTY = 50.0                         # CME E-mini Russell 2000 ($50 pro Indexpunkt)
-YM = 5.0                           # CME E-mini Dow Jones ($5 pro Indexpunkt)
-default_multiplier = 1.0           # Standard-Multiplikator für ungemappte Instrumente

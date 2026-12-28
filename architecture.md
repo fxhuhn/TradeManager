@@ -129,7 +129,6 @@ This section provides a detailed reference of all public classes and functions i
 - `FuturesConfig` (Class): Configuration for automatic signal transformation into CME futures.
   - `is_strategy_enabled` (Method): Evaluates whether a strategy is permitted to transform into futures, supporting wildcard declarations.
   - `get_margin_requirement` (Method): Returns the configured margin cash buffer for a future symbol.
-  - `get_multiplier` (Method): Returns the contract point multiplier for a future symbol (e.g. MES=5.0, MNQ=2.0).
 - `FlexQueryConfig` (Class): Configuration for Interactive Brokers Flex Query web service synchronization.
 - `Config` (Class): Parent configuration object nesting TWS, App, Account, Telegram, Futures, and Flex Query configs.
 - `load_env` (Function): Loads environment variables from the given environment path.
@@ -141,6 +140,7 @@ This section provides a detailed reference of all public classes and functions i
 - `run_migrations` (Function): Executes SQLite schema migrations.
 - `transaction` (Function): Async context manager for database transactions.
 - `run_db_backup` (Function): Performs database backup using `VACUUM INTO`.
+- `get_next_temp_id` (Function): Queries DB to generate the next negative temporary order ID.
 
 ### 4.3 Module: `app.core.logging_setup`
 - `clean_ib_async_warnings_processor` (Function): Standardizes warnings from the `ib_async` library.
@@ -191,7 +191,6 @@ This section provides a detailed reference of all public classes and functions i
 - `run_csv_import` (Function): Orchestrates directory polling and loading of new CSV targets.
 - `resolve_account_id` (Function): Queries TWS to determine the default target account ID.
 - `fetch_account_balance_metrics` (Function): Fetches real-time account data from IBKR.
-- `get_next_temp_id` (Function): Queries DB to increment temporary execution sequence.
 
 ### 4.8 Module: `app.services.notifier`
 - `BracketOrderDict` (Class): TypedDict representing order details for bracket or OCA submissions.

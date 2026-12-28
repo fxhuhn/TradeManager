@@ -22,7 +22,7 @@ import structlog
 from ib_async import IB, Order, Trade
 
 from app.core.config import Config
-from app.core.db import transaction
+from app.core.db import get_next_temp_id, transaction
 from app.core.models import OrderRow, order_row_from_db_row, parse_positive_decimal
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.order_builder import (
@@ -821,7 +821,7 @@ async def _record_unassigned_position(
         avg_cost=float(avg_cost),
     )
 
-    temp_id = await _get_next_recovery_temp_id(database_connection)
+    temp_id = await get_next_temp_id(database_connection)
     trade_group_id = f"UNASSIGNED_{symbol}_{account_id}"
     now_iso = datetime.now(UTC).isoformat()
 
@@ -1247,7 +1247,7 @@ async def _recover_broker_position_deficit(
             tws_completed_orders=tws_completed_orders,
         )
 
-        temp_id = await _get_next_recovery_temp_id(database_connection)
+        temp_id = await get_next_temp_id(database_connection)
         now_iso = datetime.now(UTC).isoformat()
         exit_action = "SELL" if entry_action == "BUY" else "BUY"
         target_price_value = (
@@ -1451,13 +1451,3 @@ async def _resolve_external_exit_price(
         commission=Decimal("0.0"),
         has_verified_fill=False,
     )
-
-
-async def _get_next_recovery_temp_id(database_connection: aiosqlite.Connection) -> int:
-    """Ermittelt die nächste freie negative Sequenz-ID für synthetische Recovery-Orders."""
-    query = "SELECT MIN(order_id) FROM orders WHERE order_id < 0"
-    async with database_connection.execute(query) as cursor:
-        row = await cursor.fetchone()
-        if row and row[0] is not None and row[0] < 0:
-            return int(row[0]) - 1
-        return -1

@@ -21,7 +21,7 @@ import structlog
 from ib_async import IB
 
 from app.core.config import Config
-from app.core.db import transaction
+from app.core.db import get_next_temp_id, transaction
 from app.core.logging_setup import TAG_FILE_ERROR
 from app.core.models import LegRow
 from app.services.csv_reader import load_csv, validate_group
@@ -1291,11 +1291,3 @@ async def fetch_account_balance_metrics(
         )
 
     return _build_account_balance_metrics(retrieved_values)
-
-
-async def get_next_temp_id(db: aiosqlite.Connection) -> int:
-    """Generiert eine neue negative temporäre ID zur Vermeidung von TWS-ID-Kollisionen."""
-    async with db.execute("SELECT MIN(order_id) FROM orders") as cursor:
-        row = await cursor.fetchone()
-        value = row[0] if row and row[0] is not None else 0
-        return min(value, 0) - 1
