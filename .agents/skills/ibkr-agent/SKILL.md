@@ -78,6 +78,7 @@ for pos in positions:
 - **Timeouts**: Wrap network-sensitive calls in `asyncio.wait_for`.
 - **API Warnings**: Handle system warnings gracefully. Do not raise exceptions on warnings (like warning code `2104` - market data farm connection is OK).
 - **Exceptions**: Catch `ConnectionError`, `asyncio.TimeoutError`, and `OSError` at system boundaries.
+- **Event Replay on Polling**: `ib_async` polling calls can re-emit callbacks for known records (e.g., `reqExecutionsAsync()` re-emits `commissionReportEvent` for all executions of the current trading day). Keep TWS callbacks idempotent/deduplicated and verify replay side effects before adding `req*Async()` calls to periodic loops.
 
 ---
 
