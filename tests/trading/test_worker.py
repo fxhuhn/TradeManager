@@ -2122,6 +2122,157 @@ async def test_handle_reauthorization_wait_unexpected_retry_exception(
 
 
 @pytest.mark.asyncio
+async def test_handle_reauthorization_wait_cancels_on_market_close_while_disconnected(
+    db, test_config
+) -> None:
+    """Verifies handle_reauthorization_wait cancels orders if market closes during TWS disconnect."""
+    from app.trading.worker import handle_reauthorization_wait
+
+    order_row = OrderRow(
+        order_id=204,
+        perm_id=None,
+        parent_id=None,
+        trade_group_id="TG_REAUTH_DISC_CLOSE",
+        account_id="U12345",
+        bracket_role="ENTRY",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="BUY",
+        quantity=10,
+        order_type="LMT",
+        target_price=Decimal("150.0"),
+        tif="DAY",
+        strategy_name="Test",
+        status="Created",
+    )
+    async with db.execute(
+        "INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, target_price, tif, status) "
+        "VALUES (204, 'TG_REAUTH_DISC_CLOSE', 'U12345', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'LMT', '150.0', 'DAY', 'Created')"
+    ):
+        pass
+    await db.commit()
+
+    mock_ib = MagicMock()
+    mock_ib.isConnected.return_value = False
+    mock_ib.whatIfOrderAsync = AsyncMock()
+
+    mock_notifier = MagicMock()
+    mock_notifier.send_message = AsyncMock()
+
+    # False at loop start, False after slice, False on first disconnect check, True on second disconnect check
+    market_closed_sequence = [False, False, False, True]
+
+    def mock_market_closed(_symbol: str) -> bool:
+        if market_closed_sequence:
+            return market_closed_sequence.pop(0)
+        return True
+
+    with (
+        patch(
+            "app.trading.worker.is_market_closed_for_symbol",
+            side_effect=mock_market_closed,
+        ),
+        patch("app.trading.worker.asyncio.sleep", AsyncMock()),
+    ):
+        result = await handle_reauthorization_wait(
+            db=db,
+            interactive_brokers=mock_ib,
+            contract=MagicMock(),
+            simulated_order=MagicMock(),
+            entry_order=order_row,
+            config=test_config,
+            notifier=mock_notifier,
+            slice_sleep_s=100000.0,
+        )
+
+    assert result is False
+    mock_ib.whatIfOrderAsync.assert_not_awaited()
+    async with db.execute("SELECT status FROM orders WHERE order_id = 204") as cursor:
+        row = await cursor.fetchone()
+    assert row is not None
+    assert row["status"] == "Cancelled"
+    sent_texts = [call[0][0] for call in mock_notifier.send_message.call_args_list]
+    assert any(
+        "SIGNALE VERFALLEN (Börsenschluss erreicht)" in text for text in sent_texts
+    )
+
+
+@pytest.mark.asyncio
+async def test_handle_reauthorization_wait_escapes_html_in_error_text(
+    db, test_config
+) -> None:
+    """Verifies unexpected broker error text is HTML-escaped before sending to Telegram."""
+    from app.trading.worker import handle_reauthorization_wait
+
+    order_row = OrderRow(
+        order_id=205,
+        perm_id=None,
+        parent_id=None,
+        trade_group_id="TG_REAUTH_HTML",
+        account_id="U12345",
+        bracket_role="ENTRY",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="BUY",
+        quantity=10,
+        order_type="LMT",
+        target_price=Decimal("150.0"),
+        tif="DAY",
+        strategy_name="Test",
+        status="Created",
+    )
+    async with db.execute(
+        "INSERT INTO orders (order_id, trade_group_id, account_id, bracket_role, symbol, sec_type, exchange, action, quantity, order_type, target_price, tif, status) "
+        "VALUES (205, 'TG_REAUTH_HTML', 'U12345', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'LMT', '150.0', 'DAY', 'Created')"
+    ):
+        pass
+    await db.commit()
+
+    mock_ib = MagicMock()
+    mock_ib.isConnected.return_value = True
+    mock_ib.whatIfOrderAsync = AsyncMock(
+        side_effect=RuntimeError("Invalid <order> & margin > limit")
+    )
+
+    mock_notifier = MagicMock()
+    mock_notifier.send_message = AsyncMock()
+
+    market_closed_sequence = [False, False, True]
+
+    def mock_market_closed(_symbol: str) -> bool:
+        if market_closed_sequence:
+            return market_closed_sequence.pop(0)
+        return True
+
+    with (
+        patch(
+            "app.trading.worker.is_market_closed_for_symbol",
+            side_effect=mock_market_closed,
+        ),
+        patch("app.trading.worker.asyncio.sleep", AsyncMock()),
+    ):
+        result = await handle_reauthorization_wait(
+            db=db,
+            interactive_brokers=mock_ib,
+            contract=MagicMock(),
+            simulated_order=MagicMock(),
+            entry_order=order_row,
+            config=test_config,
+            notifier=mock_notifier,
+            slice_sleep_s=100000.0,
+        )
+
+    assert result is False
+    sent_texts = [call[0][0] for call in mock_notifier.send_message.call_args_list]
+    assert any(
+        "Invalid &lt;order&gt; &amp; margin &gt; limit" in text for text in sent_texts
+    )
+    assert all("<order>" not in text for text in sent_texts)
+
+
+@pytest.mark.asyncio
 async def test_verify_margin_and_cushion_error_event_connect_failure(
     db, test_config
 ) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import html
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from decimal import Decimal, InvalidOperation
@@ -538,7 +539,7 @@ async def _evaluate_margin_warnings(
     if margin_usage_percentage > Decimal("50.0"):
         logger.warning(
             "High margin usage warning.",
-            margin_utilization=f"{float(margin_usage_percentage):.1f}%",
+            margin_utilization=f"{margin_usage_percentage:.1f}%",
             init_margin=float(init_margin_after),
             net_liquidation=float(equity_with_loan),
         )
@@ -565,6 +566,46 @@ def _get_whatif_timeout_s(config: Config) -> float:
     except Exception as config_error:
         logger.debug("Fallback to default whatif_timeout_s", error=str(config_error))
     return 10.0
+
+
+def _is_reauth_market_closed(
+    symbol: str,
+    session_schedule: MarketSessionSchedule | None,
+) -> bool:
+    """Prüft Marktschluss unter Beibehaltung der optionalen session_schedule-Übergabe."""
+    if session_schedule is not None:
+        return is_market_closed_for_symbol(symbol, session_schedule=session_schedule)
+    return is_market_closed_for_symbol(symbol)
+
+
+async def _cancel_reauth_group_on_market_close(
+    db: aiosqlite.Connection,
+    entry_order: OrderRow,
+    notifier: TelegramNotifier,
+    reason_log: str,
+) -> None:
+    """Storniert alle Orders der Trade-Gruppe bei Börsenschluss und sendet Telegram-Alert."""
+    logger.warning(
+        reason_log,
+        symbol=entry_order.symbol,
+        trade_group_id=entry_order.trade_group_id,
+    )
+    async with transaction(db):
+        await db.execute(
+            "UPDATE orders SET status = 'Cancelled' WHERE trade_group_id = ?",
+            (entry_order.trade_group_id,),
+        )
+    await notifier.send_message(
+        build_tree_message(
+            title="SIGNALE VERFALLEN (Börsenschluss erreicht)",
+            context=entry_order.symbol,
+            emoji="🚨",
+            rows=[
+                ("Status", "Orders storniert (Cancelled)"),
+                ("Grund", "Keine Reautorisierung bis zum Handelsschluss erfolgt."),
+            ],
+        )
+    )
 
 
 async def handle_reauthorization_wait(
@@ -608,37 +649,30 @@ async def handle_reauthorization_wait(
     attempt = 1
     reauth_interval_minutes = int(config.app.reauth_check_interval_s // 60)
     await notifier.send_message(
-        f"🔑 <b>REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})</b> | <code>{entry_order.symbol}</code>\n"
-        f"├─ <b>Status:</b> Ausführung pausiert\n"
-        f"├─ <b>Grund:</b> <i>IBKR verlangt Token-Bestätigung im Client Portal!</i>\n"
-        f"└─ <b>Nächste Prüfung:</b> In {reauth_interval_minutes} Minuten (Verfall bei Börsenschluss)."
+        build_tree_message(
+            title=f"REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})",
+            context=entry_order.symbol,
+            emoji="🔑",
+            rows=[
+                ("Status", "Ausführung pausiert"),
+                ("Grund", "<i>IBKR verlangt Token-Bestätigung im Client Portal!</i>"),
+                (
+                    "Nächste Prüfung",
+                    f"In {reauth_interval_minutes} Minuten (Verfall bei Börsenschluss).",
+                ),
+            ],
+        )
     )
 
     reauth_interval = float(config.app.reauth_check_interval_s)
 
     while True:
-        is_closed_now = (
-            is_market_closed_for_symbol(
-                entry_order.symbol, session_schedule=session_schedule
-            )
-            if session_schedule is not None
-            else is_market_closed_for_symbol(entry_order.symbol)
-        )
-        if is_closed_now:
-            logger.warning(
+        if _is_reauth_market_closed(entry_order.symbol, session_schedule):
+            await _cancel_reauth_group_on_market_close(
+                db,
+                entry_order,
+                notifier,
                 "Market closed for symbol while waiting for reauthorization. Cancelling orders.",
-                symbol=entry_order.symbol,
-                trade_group_id=entry_order.trade_group_id,
-            )
-            async with transaction(db):
-                await db.execute(
-                    "UPDATE orders SET status = 'Cancelled' WHERE trade_group_id = ?",
-                    (entry_order.trade_group_id,),
-                )
-            await notifier.send_message(
-                f"🚨 <b>SIGNALE VERFALLEN (Börsenschluss erreicht)</b> | <code>{entry_order.symbol}</code>\n"
-                f"├─ <b>Status:</b> Orders storniert (Cancelled)\n"
-                f"└─ <b>Grund:</b> Keine Reautorisierung bis zum Handelsschluss erfolgt."
             )
             return False
 
@@ -648,32 +682,24 @@ async def handle_reauthorization_wait(
             await asyncio.sleep(step_sleep)
             elapsed += step_sleep
 
-            is_closed_slice = (
-                is_market_closed_for_symbol(
-                    entry_order.symbol, session_schedule=session_schedule
-                )
-                if session_schedule is not None
-                else is_market_closed_for_symbol(entry_order.symbol)
-            )
-            if is_closed_slice:
-                logger.warning(
+            if _is_reauth_market_closed(entry_order.symbol, session_schedule):
+                await _cancel_reauth_group_on_market_close(
+                    db,
+                    entry_order,
+                    notifier,
                     "Market closed during reauth interval slice. Cancelling orders.",
-                    symbol=entry_order.symbol,
-                    trade_group_id=entry_order.trade_group_id,
-                )
-                async with transaction(db):
-                    await db.execute(
-                        "UPDATE orders SET status = 'Cancelled' WHERE trade_group_id = ?",
-                        (entry_order.trade_group_id,),
-                    )
-                await notifier.send_message(
-                    f"🚨 <b>SIGNALE VERFALLEN (Börsenschluss erreicht)</b> | <code>{entry_order.symbol}</code>\n"
-                    f"├─ <b>Status:</b> Orders storniert (Cancelled)\n"
-                    f"└─ <b>Grund:</b> Keine Reautorisierung bis zum Handelsschluss erfolgt."
                 )
                 return False
 
         while not interactive_brokers.isConnected():
+            if _is_reauth_market_closed(entry_order.symbol, session_schedule):
+                await _cancel_reauth_group_on_market_close(
+                    db,
+                    entry_order,
+                    notifier,
+                    "Market closed while TWS disconnected during reauth wait. Cancelling orders.",
+                )
+                return False
             logger.warning(
                 "TWS disconnected during reauth wait. Waiting for reconnection...",
                 symbol=entry_order.symbol,
@@ -699,9 +725,15 @@ async def handle_reauthorization_wait(
                 attempt=attempt,
             )
             await notifier.send_message(
-                f"✅ <b>REAUTORISIERUNG ERFOLGREICH</b> | <code>{entry_order.symbol}</code>\n"
-                f"├─ <b>Status:</b> Sitzung autorisiert nach {attempt} Versuchen\n"
-                f"└─ <b>Aktion:</b> Setze Übertragung der Orders fort..."
+                build_tree_message(
+                    title="REAUTORISIERUNG ERFOLGREICH",
+                    context=entry_order.symbol,
+                    emoji="✅",
+                    rows=[
+                        ("Status", f"Sitzung autorisiert nach {attempt} Versuchen"),
+                        ("Aktion", "Setze Übertragung der Orders fort..."),
+                    ],
+                )
             )
             return True
 
@@ -715,10 +747,22 @@ async def handle_reauthorization_wait(
                     error=error_text,
                 )
                 await notifier.send_message(
-                    f"🔑 <b>REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})</b> | <code>{entry_order.symbol}</code>\n"
-                    f"├─ <b>Status:</b> Ausführung weiterhin pausiert\n"
-                    f"├─ <b>Grund:</b> <i>IBKR verlangt weiterhin Token-Bestätigung im Client Portal.</i>\n"
-                    f"└─ <b>Nächste Prüfung:</b> In {reauth_interval_minutes} Minuten."
+                    build_tree_message(
+                        title=f"REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})",
+                        context=entry_order.symbol,
+                        emoji="🔑",
+                        rows=[
+                            ("Status", "Ausführung weiterhin pausiert"),
+                            (
+                                "Grund",
+                                "<i>IBKR verlangt weiterhin Token-Bestätigung im Client Portal.</i>",
+                            ),
+                            (
+                                "Nächste Prüfung",
+                                f"In {reauth_interval_minutes} Minuten.",
+                            ),
+                        ],
+                    )
                 )
             else:
                 logger.warning(
@@ -727,10 +771,20 @@ async def handle_reauthorization_wait(
                     attempt=attempt,
                     error=error_text,
                 )
+                escaped_error = html.escape(error_text)
                 await notifier.send_message(
-                    f"🔑 <b>REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})</b> | <code>{entry_order.symbol}</code>\n"
-                    f"├─ <b>Status:</b> Prüfung fehlgeschlagen ({error_text})\n"
-                    f"└─ <b>Nächste Prüfung:</b> In {reauth_interval_minutes} Minuten."
+                    build_tree_message(
+                        title=f"REAUTORISIERUNG ERFORDERLICH (Versuch #{attempt})",
+                        context=entry_order.symbol,
+                        emoji="🔑",
+                        rows=[
+                            ("Status", f"Prüfung fehlgeschlagen ({escaped_error})"),
+                            (
+                                "Nächste Prüfung",
+                                f"In {reauth_interval_minutes} Minuten.",
+                            ),
+                        ],
+                    )
                 )
 
 
@@ -1353,10 +1407,19 @@ async def _apply_loc_gtd_guard(
             )
         cutoff_display = cutoff_string[9:14] if len(cutoff_string) >= 14 else "15:48"
         await context.notifier.send_message(
-            f"⚠️ <b>LMT-EXIT ÜBERSPRINGEN (Cut-Off erreicht)</b> | <code>{child.symbol}</code>\n"
-            f"├─ <b>Order-ID:</b> <code>{tws_order_id}</code>\n"
-            f"├─ <b>Status:</b> Cancelled (nicht übermittelt)\n"
-            f"└─ <b>Grund:</b> {cutoff_display} Verfall für LMT erreicht. LOC-Schwester sichert Glattstellung."
+            build_tree_message(
+                title="LMT-EXIT ÜBERSPRINGEN (Cut-Off erreicht)",
+                context=child.symbol,
+                emoji="⚠️",
+                rows=[
+                    ("Order-ID", f"<code>{tws_order_id}</code>"),
+                    ("Status", "Cancelled (nicht übermittelt)"),
+                    (
+                        "Grund",
+                        f"{cutoff_display} Verfall für LMT erreicht. LOC-Schwester sichert Glattstellung.",
+                    ),
+                ],
+            )
         )
         return False, child
 
@@ -2107,9 +2170,20 @@ async def _cancel_empty_exit_order(
         title="EXIT ABGEBROCHEN",
         file_name=child.trade_group_id,
         status="Storniert",
-        details=f"Keine offene Position für {child.symbol} vorhanden (Depotbestand: {float(live_position)}).",
+        details=(
+            f"Keine offene Position für {child.symbol} vorhanden "
+            f"(Depotbestand: {_format_decimal_quantity(live_position)})."
+        ),
         emoji="⚠️",
     )
+
+
+def _format_decimal_quantity(quantity: Decimal) -> str:
+    """Formatiert eine Decimal-Stückzahl verlustfrei ohne wissenschaftliche Notation."""
+    formatted = f"{quantity:f}"
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return formatted or "0"
 
 
 async def _reduce_exit_order_quantity(
@@ -2144,7 +2218,11 @@ async def _reduce_exit_order_quantity(
         title="EXIT MENGE ANGEPASST",
         file_name=child.trade_group_id,
         status="Reduziert",
-        details=f"Stückzahl für {child.symbol} von {float(intended_quantity)} auf {float(available_quantity)} reduziert.",
+        details=(
+            f"Stückzahl für {child.symbol} von "
+            f"{_format_decimal_quantity(intended_quantity)} auf "
+            f"{_format_decimal_quantity(available_quantity)} reduziert."
+        ),
         emoji="⚠️",
     )
 

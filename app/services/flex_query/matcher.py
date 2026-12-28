@@ -132,6 +132,101 @@ def _matches_existing_fingerprint(
     return False
 
 
+def _build_matched_action(
+    trade: FlexTradeRecord,
+    action_type: str,
+    context: HistoricalTradeContext,
+) -> FlexTradeReconciliationAction:
+    """Erstellt eine FlexTradeReconciliationAction aus einem zugeordneten Trade-Kontext."""
+    return FlexTradeReconciliationAction(
+        trade=trade,
+        action_type=action_type,
+        matched_trade_group_id=context.trade_group_id,
+        matched_parent_order_id=context.parent_order_id,
+        symbol=context.symbol,
+        strategy_name=context.strategy_name,
+        sec_type=context.sec_type,
+    )
+
+
+def _find_heuristic_context(
+    trade: FlexTradeRecord,
+    target_date: str,
+    historical_trades: Sequence[HistoricalTradeContext],
+    consumed_trade_groups: set[str],
+) -> HistoricalTradeContext | None:
+    """Stufe 4: Fallback-Heuristik nach Account, Symbol, Menge und Datum."""
+    fallback_context: HistoricalTradeContext | None = None
+    trade_quantity = Decimal(str(trade.quantity))
+
+    for context in historical_trades:
+        if context.account_id != trade.account_id:
+            continue
+        if not symbols_match(trade.symbol, context.symbol):
+            continue
+        # Invariante 2: Mengenkonsistenz
+        if abs(trade_quantity - context.quantity) > Decimal("0.0001"):
+            continue
+        if target_date < context.entry_date:
+            continue
+
+        # Bevorzuge offene (nicht abgewickelte, noch nicht konsumierte) Trades
+        if (
+            not context.is_settled
+            and context.trade_group_id not in consumed_trade_groups
+        ):
+            return context
+        if fallback_context is None:
+            fallback_context = context
+
+    return fallback_context
+
+
+def _evaluate_matched_trade(
+    trade: FlexTradeRecord,
+    matched_context: HistoricalTradeContext,
+    matched_by_order_id: bool,
+    broker_positions: Mapping[str, Decimal] | None,
+    consumed_trade_groups: set[str],
+) -> FlexTradeReconciliationAction:
+    """Wertet einen zugeordneten Flex-Trade als EXIT-Schließung oder fehlenden ENTRY aus."""
+    if trade.buy_sell.upper() == matched_context.action.upper():
+        return _build_matched_action(trade, "MISSING_ENTRY", matched_context)
+
+    if matched_context.is_settled:
+        return _build_matched_action(trade, "ALREADY_RECONCILED", matched_context)
+
+    if matched_context.status in ("Cancelled", "Error"):
+        return FlexTradeReconciliationAction(
+            trade=trade,
+            action_type="UNMATCHED",
+            symbol=trade.symbol,
+        )
+
+    # Invariante 1: Broker-Holding Guard nur für heuristische Matches (Stufe 4)
+    # und richtungsbezogen (Same-Day-Re-Entry via Stufe 2 oder offene Gegenrichtung blockieren nicht).
+    norm_sym = normalize_symbol(trade.symbol)
+    broker_qty = (
+        broker_positions.get(norm_sym, Decimal("0.0"))
+        if broker_positions is not None
+        else Decimal("0.0")
+    )
+    has_same_direction_holding = (
+        (broker_qty > Decimal("0.0"))
+        if matched_context.action.upper() == "BUY"
+        else (broker_qty < Decimal("0.0"))
+    )
+    if (
+        not matched_by_order_id
+        and broker_positions is not None
+        and has_same_direction_holding
+    ):
+        return _build_matched_action(trade, "BROKER_HOLDING_ACTIVE", matched_context)
+
+    consumed_trade_groups.add(matched_context.trade_group_id)
+    return _build_matched_action(trade, "MISSING_EXIT", matched_context)
+
+
 def match_flex_trades(
     trades: Sequence[FlexTradeRecord],
     historical_trades: Sequence[HistoricalTradeContext],
@@ -173,15 +268,7 @@ def match_flex_trades(
         matched_by_order_id = matched_context is not None
         if matched_context is not None and matched_context.is_settled:
             actions.append(
-                FlexTradeReconciliationAction(
-                    trade=trade,
-                    action_type="ALREADY_RECONCILED",
-                    matched_trade_group_id=matched_context.trade_group_id,
-                    matched_parent_order_id=matched_context.parent_order_id,
-                    symbol=matched_context.symbol,
-                    strategy_name=matched_context.strategy_name,
-                    sec_type=matched_context.sec_type,
-                )
+                _build_matched_action(trade, "ALREADY_RECONCILED", matched_context)
             )
             continue
 
@@ -200,26 +287,9 @@ def match_flex_trades(
 
         # Stufe 4: Fallback-Heuristik nach Account, Symbol, Menge und Datum
         if matched_context is None:
-            for context in historical_trades:
-                if context.account_id != trade.account_id:
-                    continue
-                if not symbols_match(trade.symbol, context.symbol):
-                    continue
-                # Invariante 2: Mengenkonsistenz
-                if abs(Decimal(str(trade.quantity)) - context.quantity) > Decimal(
-                    "0.0001"
-                ):
-                    continue
-                if target_date >= context.entry_date:
-                    # Bevorzuge offene (nicht abgewickelte, noch nicht konsumierte) Trades
-                    if (
-                        not context.is_settled
-                        and context.trade_group_id not in consumed_trade_groups
-                    ):
-                        matched_context = context
-                        break
-                    elif matched_context is None:
-                        matched_context = context
+            matched_context = _find_heuristic_context(
+                trade, target_date, historical_trades, consumed_trade_groups
+            )
 
         if matched_context is None:
             actions.append(
@@ -231,83 +301,15 @@ def match_flex_trades(
             )
             continue
 
-        # Auswertung: Schließung (EXIT) oder Einstieg (ENTRY)
-        if trade.buy_sell.upper() != matched_context.action.upper():
-            if matched_context.is_settled:
-                actions.append(
-                    FlexTradeReconciliationAction(
-                        trade=trade,
-                        action_type="ALREADY_RECONCILED",
-                        matched_trade_group_id=matched_context.trade_group_id,
-                        matched_parent_order_id=matched_context.parent_order_id,
-                        symbol=matched_context.symbol,
-                        strategy_name=matched_context.strategy_name,
-                        sec_type=matched_context.sec_type,
-                    )
-                )
-            elif matched_context.status in ("Cancelled", "Error"):
-                actions.append(
-                    FlexTradeReconciliationAction(
-                        trade=trade,
-                        action_type="UNMATCHED",
-                        symbol=trade.symbol,
-                    )
-                )
-            else:
-                # Invariante 1: Broker-Holding Guard nur für heuristische Matches (Stufe 4)
-                # und richtungsbezogen (Same-Day-Re-Entry via Stufe 2 oder offene Gegenrichtung blockieren nicht).
-                norm_sym = normalize_symbol(trade.symbol)
-                broker_qty = (
-                    broker_positions.get(norm_sym, Decimal("0.0"))
-                    if broker_positions is not None
-                    else Decimal("0.0")
-                )
-                has_same_direction_holding = (
-                    (broker_qty > Decimal("0.0"))
-                    if matched_context.action.upper() == "BUY"
-                    else (broker_qty < Decimal("0.0"))
-                )
-                if (
-                    not matched_by_order_id
-                    and broker_positions is not None
-                    and has_same_direction_holding
-                ):
-                    actions.append(
-                        FlexTradeReconciliationAction(
-                            trade=trade,
-                            action_type="BROKER_HOLDING_ACTIVE",
-                            matched_trade_group_id=matched_context.trade_group_id,
-                            matched_parent_order_id=matched_context.parent_order_id,
-                            symbol=matched_context.symbol,
-                            strategy_name=matched_context.strategy_name,
-                            sec_type=matched_context.sec_type,
-                        )
-                    )
-                else:
-                    consumed_trade_groups.add(matched_context.trade_group_id)
-                    actions.append(
-                        FlexTradeReconciliationAction(
-                            trade=trade,
-                            action_type="MISSING_EXIT",
-                            matched_trade_group_id=matched_context.trade_group_id,
-                            matched_parent_order_id=matched_context.parent_order_id,
-                            symbol=matched_context.symbol,
-                            strategy_name=matched_context.strategy_name,
-                            sec_type=matched_context.sec_type,
-                        )
-                    )
-        else:
-            actions.append(
-                FlexTradeReconciliationAction(
-                    trade=trade,
-                    action_type="MISSING_ENTRY",
-                    matched_trade_group_id=matched_context.trade_group_id,
-                    matched_parent_order_id=matched_context.parent_order_id,
-                    symbol=matched_context.symbol,
-                    strategy_name=matched_context.strategy_name,
-                    sec_type=matched_context.sec_type,
-                )
+        actions.append(
+            _evaluate_matched_trade(
+                trade=trade,
+                matched_context=matched_context,
+                matched_by_order_id=matched_by_order_id,
+                broker_positions=broker_positions,
+                consumed_trade_groups=consumed_trade_groups,
             )
+        )
 
     return actions
 

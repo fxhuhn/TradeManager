@@ -18,7 +18,7 @@ import aiosqlite
 import structlog
 
 from app.core.db import transaction
-from app.services.notifier import TelegramNotifier
+from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.order_builder import get_contract_multiplier
 
 logger = structlog.get_logger()
@@ -287,26 +287,26 @@ async def _send_settlement_notification(
     )
 
     if is_valid_target and entry_target_price is not None:
-        target_str = f"{float(entry_target_price):.2f}"
+        target_str = f"{entry_target_price:.2f}"
         if outputs.price_diff_slippage > Decimal("0.0"):
             pct = (outputs.price_diff_slippage / outputs.avg_entry_price) * Decimal(
                 "100"
             )
-            slippage_str = (
-                f"+{float(outputs.price_diff_slippage):.2f} ({float(pct):.2f}% Vorteil)"
-            )
+            slippage_str = f"+{outputs.price_diff_slippage:.2f} ({pct:.2f}% Vorteil)"
         elif outputs.price_diff_slippage < Decimal("0.0"):
             pct = (
                 abs(outputs.price_diff_slippage) / outputs.avg_entry_price
             ) * Decimal("100")
-            slippage_str = f"-{float(abs(outputs.price_diff_slippage)):.2f} ({float(pct):.2f}% Nachteil)"
+            slippage_str = (
+                f"-{abs(outputs.price_diff_slippage):.2f} ({pct:.2f}% Nachteil)"
+            )
         else:
             slippage_str = "0.00"
     else:
         target_str = (
             "N/A"
             if entry_sec_type == "FUT"
-            else (f"{float(entry_target_price):.2f}" if entry_target_price else "N/A")
+            else (f"{entry_target_price:.2f}" if entry_target_price else "N/A")
         )
         slippage_str = "N/A"
 
@@ -315,14 +315,24 @@ async def _send_settlement_notification(
         if symbol
         else f"<code>{entry_action}</code> Position"
     )
-    message = (
-        f"✅ <b>TRADE SETTLEMENT</b> | <code>{trade_group_id}</code>\n"
-        f"├─ <b>Symbol:</b> {symbol_text}\n"
-        f"├─ <b>Entry:</b> <code>{float(outputs.avg_entry_price):.2f}</code> (Target: {target_str})\n"
-        f"├─ <b>Exit:</b> <code>{float(outputs.avg_exit_price):.2f}</code>\n"
-        f"├─ <b>Slippage:</b> <code>{slippage_str}</code>\n"
-        f"├─ <b>Gebühren:</b> <code>{float(total_commissions):.2f} USD</code>\n"
-        f"└─ <b>Netto-PnL:</b> <b>{float(outputs.net_profit_loss):+.2f} USD</b> ({profit_loss_emoji})"
+    message = build_tree_message(
+        title="TRADE SETTLEMENT",
+        context=trade_group_id,
+        emoji="✅",
+        rows=[
+            ("Symbol", symbol_text),
+            (
+                "Entry",
+                f"<code>{outputs.avg_entry_price:.2f}</code> (Target: {target_str})",
+            ),
+            ("Exit", f"<code>{outputs.avg_exit_price:.2f}</code>"),
+            ("Slippage", f"<code>{slippage_str}</code>"),
+            ("Gebühren", f"<code>{total_commissions:.2f} USD</code>"),
+            (
+                "Netto-PnL",
+                f"<b>{outputs.net_profit_loss:+.2f} USD</b> ({profit_loss_emoji})",
+            ),
+        ],
     )
     await notifier.send_message(message)
 

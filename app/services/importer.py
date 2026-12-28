@@ -828,8 +828,8 @@ async def _reserve_bafin_futures_cash(
             status="Übersprungen (BaFin-Cash-Schutz)",
             details=(
                 f"Future-Order {future_symbol} ({strategy}) abgelehnt: Verfügbares Cash "
-                f"(${float(batch_cash_budget.available_futures_cash):.2f}) reicht nicht für den "
-                f"erforderlichen Margin-Puffer (${float(required_margin):.2f})."
+                f"(${batch_cash_budget.available_futures_cash:.2f}) reicht nicht für den "
+                f"erforderlichen Margin-Puffer (${required_margin:.2f})."
             ),
             emoji="🛡️",
             title="BAFIN CASH-SCHUTZ",
@@ -921,6 +921,99 @@ async def _validate_and_align_standalone_exit(
     return target_quantity
 
 
+async def _upsert_single_order_leg(
+    db: aiosqlite.Connection,
+    *,
+    leg: LegRow,
+    trade_group_id: str,
+    account_id: str,
+    parent_id: int | None,
+    target_quantity: int,
+    existing_order_id: int | None = None,
+) -> int:
+    """Führt atomaren INSERT oder UPDATE für ein einzelnes Order-Leg aus."""
+    target_price_str = str(leg.target_price) if leg.target_price is not None else None
+    if existing_order_id is not None:
+        if parent_id is None:
+            await db.execute(
+                """
+                UPDATE orders SET
+                    symbol = ?, sec_type = ?, exchange = ?, action = ?,
+                    quantity = ?, order_type = ?, target_price = ?, tif = ?,
+                    strategy_name = ?, status = 'Created', retry_count = 0
+                WHERE order_id = ?
+                """,
+                (
+                    leg.symbol,
+                    leg.sec_type,
+                    leg.exchange,
+                    leg.action,
+                    target_quantity,
+                    leg.order_type,
+                    target_price_str,
+                    leg.tif,
+                    leg.strategy_name,
+                    existing_order_id,
+                ),
+            )
+        else:
+            await db.execute(
+                """
+                UPDATE orders SET
+                    parent_id = ?, symbol = ?, sec_type = ?, exchange = ?, action = ?,
+                    quantity = ?, order_type = ?, target_price = ?, tif = ?,
+                    strategy_name = ?, status = 'Created', retry_count = 0
+                WHERE order_id = ?
+                """,
+                (
+                    parent_id,
+                    leg.symbol,
+                    leg.sec_type,
+                    leg.exchange,
+                    leg.action,
+                    target_quantity,
+                    leg.order_type,
+                    target_price_str,
+                    leg.tif,
+                    leg.strategy_name,
+                    existing_order_id,
+                ),
+            )
+        return existing_order_id
+
+    new_order_id = await get_next_temp_id(db)
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type,
+            target_price, tif, strategy_name, status, retry_count
+        ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, 'Created', 0
+        )
+        """,
+        (
+            new_order_id,
+            parent_id,
+            trade_group_id,
+            account_id,
+            leg.bracket_role,
+            leg.symbol,
+            leg.sec_type,
+            leg.exchange,
+            leg.action,
+            target_quantity,
+            leg.order_type,
+            target_price_str,
+            leg.tif,
+            leg.strategy_name,
+        ),
+    )
+    return new_order_id
+
+
 async def _upsert_trade_group_legs(
     db: aiosqlite.Connection,
     trade_group_id: str,
@@ -933,7 +1026,7 @@ async def _upsert_trade_group_legs(
     """Führt die atomaren INSERT/UPDATE (UPSERT) Operationen in der Datenbank aus."""
     try:
         async with transaction(db):
-            entry_order_id = None
+            entry_order_id: int | None = None
 
             # Prüfen ob dieser Entry bereits in der DB existiert
             async with db.execute(
@@ -946,34 +1039,19 @@ async def _upsert_trade_group_legs(
                 entry_order_id = row["order_id"]
                 existing_status = row["status"]
                 if existing_status in ("Created", "Error", "Cancelled"):
-                    if entry_leg:
-                        await db.execute(
-                            """
-                            UPDATE orders SET
-                                symbol = ?, sec_type = ?, exchange = ?, action = ?,
-                                quantity = ?, order_type = ?, target_price = ?, tif = ?,
-                                strategy_name = ?, status = 'Created', retry_count = 0
-                            WHERE order_id = ?
-                            """,
-                            (
-                                entry_leg.symbol,
-                                entry_leg.sec_type,
-                                entry_leg.exchange,
-                                entry_leg.action,
-                                target_quantity,
-                                entry_leg.order_type,
-                                str(entry_leg.target_price)
-                                if entry_leg.target_price is not None
-                                else None,
-                                entry_leg.tif,
-                                entry_leg.strategy_name,
-                                entry_order_id,
-                            ),
-                        )
-                    else:
+                    if not entry_leg:
                         raise ValueError(
                             f"Standalone exit order imported, but matching ENTRY order in DB is in invalid status '{existing_status}'"
                         )
+                    await _upsert_single_order_leg(
+                        db,
+                        leg=entry_leg,
+                        trade_group_id=trade_group_id,
+                        account_id=account_id,
+                        parent_id=None,
+                        target_quantity=target_quantity,
+                        existing_order_id=entry_order_id,
+                    )
                 else:
                     logger.info(
                         "ENTRY order is already active/completed. Skipping ENTRY write/update.",
@@ -981,35 +1059,13 @@ async def _upsert_trade_group_legs(
                         status=existing_status,
                     )
             elif entry_leg:
-                entry_order_id = await get_next_temp_id(db)
-                await db.execute(
-                    """
-                    INSERT INTO orders (
-                        order_id, parent_id, trade_group_id, account_id, bracket_role,
-                        symbol, sec_type, exchange, action, quantity, order_type,
-                        target_price, tif, strategy_name, status, retry_count
-                    ) VALUES (
-                        ?, NULL, ?, ?, 'ENTRY',
-                        ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, 'Created', 0
-                    )
-                    """,
-                    (
-                        entry_order_id,
-                        trade_group_id,
-                        account_id,
-                        entry_leg.symbol,
-                        entry_leg.sec_type,
-                        entry_leg.exchange,
-                        entry_leg.action,
-                        target_quantity,
-                        entry_leg.order_type,
-                        str(entry_leg.target_price)
-                        if entry_leg.target_price is not None
-                        else None,
-                        entry_leg.tif,
-                        entry_leg.strategy_name,
-                    ),
+                entry_order_id = await _upsert_single_order_leg(
+                    db,
+                    leg=entry_leg,
+                    trade_group_id=trade_group_id,
+                    account_id=account_id,
+                    parent_id=None,
+                    target_quantity=target_quantity,
                 )
             else:
                 raise ValueError(
@@ -1033,65 +1089,24 @@ async def _upsert_trade_group_legs(
                     child_row = await cursor.fetchone()
 
                 if child_row:
-                    child_order_id = child_row["order_id"]
-                    existing_status = child_row["status"]
-                    if existing_status in ("Created", "Error", "Cancelled"):
-                        await db.execute(
-                            """
-                            UPDATE orders SET
-                                parent_id = ?, symbol = ?, sec_type = ?, exchange = ?, action = ?,
-                                quantity = ?, order_type = ?, target_price = ?, tif = ?,
-                                strategy_name = ?, status = 'Created', retry_count = 0
-                            WHERE order_id = ?
-                            """,
-                            (
-                                entry_order_id,
-                                leg.symbol,
-                                leg.sec_type,
-                                leg.exchange,
-                                leg.action,
-                                target_quantity,
-                                leg.order_type,
-                                str(leg.target_price)
-                                if leg.target_price is not None
-                                else None,
-                                leg.tif,
-                                leg.strategy_name,
-                                child_order_id,
-                            ),
+                    if child_row["status"] in ("Created", "Error", "Cancelled"):
+                        await _upsert_single_order_leg(
+                            db,
+                            leg=leg,
+                            trade_group_id=trade_group_id,
+                            account_id=account_id,
+                            parent_id=entry_order_id,
+                            target_quantity=target_quantity,
+                            existing_order_id=child_row["order_id"],
                         )
                 else:
-                    child_order_id = await get_next_temp_id(db)
-                    await db.execute(
-                        """
-                        INSERT INTO orders (
-                            order_id, parent_id, trade_group_id, account_id, bracket_role,
-                            symbol, sec_type, exchange, action, quantity, order_type,
-                            target_price, tif, strategy_name, status, retry_count
-                        ) VALUES (
-                            ?, ?, ?, ?, ?,
-                            ?, ?, ?, ?, ?, ?,
-                            ?, ?, ?, 'Created', 0
-                        )
-                        """,
-                        (
-                            child_order_id,
-                            entry_order_id,
-                            trade_group_id,
-                            account_id,
-                            leg.bracket_role,
-                            leg.symbol,
-                            leg.sec_type,
-                            leg.exchange,
-                            leg.action,
-                            target_quantity,
-                            leg.order_type,
-                            str(leg.target_price)
-                            if leg.target_price is not None
-                            else None,
-                            leg.tif,
-                            leg.strategy_name,
-                        ),
+                    await _upsert_single_order_leg(
+                        db,
+                        leg=leg,
+                        trade_group_id=trade_group_id,
+                        account_id=account_id,
+                        parent_id=entry_order_id,
+                        target_quantity=target_quantity,
                     )
 
         logger.info(
@@ -1144,6 +1159,51 @@ def _extract_account_cache_values(
     return extracted
 
 
+def _normalize_cushion_pct(
+    raw_cushion: Decimal | None,
+    default: Decimal = Decimal("100.0"),
+) -> Decimal:
+    """Normalisiert IBKR-Cushion-Werte (0.0–1.0 oder 0–100) konsistent auf Prozent."""
+    if raw_cushion is None:
+        return default
+    return (
+        raw_cushion * Decimal("100.0") if raw_cushion <= Decimal("1.0") else raw_cushion
+    )
+
+
+def _build_account_balance_metrics(
+    values: dict[str, Decimal],
+) -> AccountBalanceMetrics:
+    """Erstellt AccountBalanceMetrics aus extrahierten IBKR-Kontowerten."""
+    zero = Decimal("0.0")
+    return AccountBalanceMetrics(
+        net_liquidation_value=values.get("NetLiquidation", zero),
+        available_funds_value=values.get("AvailableFunds", zero),
+        total_cash_value=values.get("TotalCashValue", zero),
+        maint_margin_req=values.get("MaintMarginReq", zero),
+        cushion_pct=_normalize_cushion_pct(values.get("Cushion")),
+        buying_power=values.get("BuyingPower", zero),
+    )
+
+
+def _log_account_balance_metrics(
+    message: str,
+    account_id: str,
+    metrics: AccountBalanceMetrics,
+) -> None:
+    """Protokolliert geladene Kontokennzahlen strukturiert."""
+    logger.info(
+        message,
+        account=account_id,
+        net_liquidation=float(metrics.net_liquidation_value),
+        available_funds=float(metrics.available_funds_value),
+        total_cash_value=float(metrics.total_cash_value),
+        maint_margin_req=float(metrics.maint_margin_req),
+        cushion_pct=float(metrics.cushion_pct),
+        buying_power=float(metrics.buying_power),
+    )
+
+
 async def fetch_account_balance_metrics(
     interactive_brokers: IB, account_id: str = ""
 ) -> AccountBalanceMetrics:
@@ -1152,13 +1212,6 @@ async def fetch_account_balance_metrics(
     MaintMarginReq, Cushion, BuyingPower) von Interactive Brokers ab. Versucht es zuerst
     aus dem Cache (accountValues()) und fällt bei Bedarf auf einen accountSummaryAsync()-Aufruf zurück.
     """
-    net_liquidation_value = Decimal("0.0")
-    available_funds_value = Decimal("0.0")
-    total_cash_value = Decimal("0.0")
-    maint_margin_req = Decimal("0.0")
-    cushion_pct = Decimal("100.0")
-    buying_power = Decimal("0.0")
-
     core_tags = {"NetLiquidation", "AvailableFunds", "TotalCashValue"}
     extended_tags = {"MaintMarginReq", "Cushion", "BuyingPower"}
     all_relevant_tags = core_tags | extended_tags
@@ -1193,33 +1246,11 @@ async def fetch_account_balance_metrics(
             cache_values.update(summary_cached)
 
     if core_tags.issubset(cache_values.keys()):
-        raw_cushion = cache_values.get("Cushion")
-        calc_cushion = Decimal("100.0")
-        if raw_cushion is not None:
-            calc_cushion = (
-                raw_cushion * Decimal("100.0")
-                if raw_cushion <= Decimal("1.0")
-                else raw_cushion
-            )
-
-        logger.info(
-            "Account values successfully loaded from cache",
-            account=account_id,
-            net_liquidation=float(cache_values["NetLiquidation"]),
-            available_funds=float(cache_values["AvailableFunds"]),
-            total_cash_value=float(cache_values["TotalCashValue"]),
-            maint_margin_req=float(cache_values.get("MaintMarginReq", Decimal("0.0"))),
-            cushion_pct=float(calc_cushion),
-            buying_power=float(cache_values.get("BuyingPower", Decimal("0.0"))),
+        metrics = _build_account_balance_metrics(cache_values)
+        _log_account_balance_metrics(
+            "Account values successfully loaded from cache", account_id, metrics
         )
-        return AccountBalanceMetrics(
-            net_liquidation_value=cache_values["NetLiquidation"],
-            available_funds_value=cache_values["AvailableFunds"],
-            total_cash_value=cache_values["TotalCashValue"],
-            maint_margin_req=cache_values.get("MaintMarginReq", Decimal("0.0")),
-            cushion_pct=calc_cushion,
-            buying_power=cache_values.get("BuyingPower", Decimal("0.0")),
-        )
+        return metrics
 
     logger.info(
         "Some account values not in cache. Calling accountSummaryAsync.",
@@ -1248,60 +1279,18 @@ async def fetch_account_balance_metrics(
                         error=str(exception),
                     )
 
-        raw_cushion = retrieved_values.get("Cushion")
-        calc_cushion = Decimal("100.0")
-        if raw_cushion is not None:
-            calc_cushion = (
-                raw_cushion * Decimal("100.0")
-                if raw_cushion <= Decimal("1.0")
-                else raw_cushion
-            )
-
-        logger.info(
-            "Account values loaded via accountSummaryAsync",
-            account=account_id,
-            net_liquidation=float(
-                retrieved_values.get("NetLiquidation", Decimal("0.0"))
-            ),
-            available_funds=float(
-                retrieved_values.get("AvailableFunds", Decimal("0.0"))
-            ),
-            total_cash_value=float(
-                retrieved_values.get("TotalCashValue", Decimal("0.0"))
-            ),
-            maint_margin_req=float(
-                retrieved_values.get("MaintMarginReq", Decimal("0.0"))
-            ),
-            cushion_pct=float(calc_cushion),
-            buying_power=float(retrieved_values.get("BuyingPower", Decimal("0.0"))),
+        metrics = _build_account_balance_metrics(retrieved_values)
+        _log_account_balance_metrics(
+            "Account values loaded via accountSummaryAsync", account_id, metrics
         )
+        return metrics
     except Exception as exception:
         logger.warning(
             "Error loading account summary asynchronously",
             error=str(exception),
         )
 
-    raw_cushion = retrieved_values.get("Cushion")
-    calc_cushion = cushion_pct
-    if raw_cushion is not None:
-        calc_cushion = (
-            raw_cushion * Decimal("100.0")
-            if raw_cushion <= Decimal("1.0")
-            else raw_cushion
-        )
-
-    return AccountBalanceMetrics(
-        net_liquidation_value=retrieved_values.get(
-            "NetLiquidation", net_liquidation_value
-        ),
-        available_funds_value=retrieved_values.get(
-            "AvailableFunds", available_funds_value
-        ),
-        total_cash_value=retrieved_values.get("TotalCashValue", total_cash_value),
-        maint_margin_req=retrieved_values.get("MaintMarginReq", maint_margin_req),
-        cushion_pct=calc_cushion,
-        buying_power=retrieved_values.get("BuyingPower", buying_power),
-    )
+    return _build_account_balance_metrics(retrieved_values)
 
 
 async def get_next_temp_id(db: aiosqlite.Connection) -> int:
