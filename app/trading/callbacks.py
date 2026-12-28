@@ -286,6 +286,7 @@ class TwsCallbacksManager:
         self._notified_cancelled_order_ids: set[int] = set()
         self._orders_with_warning_399: set[int] = set()
         self._read_only_alerted: bool = False
+        self._seen_commission_reports: dict[str, tuple[Decimal, str]] = {}
 
     def register_all(self) -> None:
         """Verknüpft die Event-Methoden mit den ib_async Signalen."""
@@ -1310,10 +1311,23 @@ class TwsCallbacksManager:
         Empfängt Kommissionsabrechnungen (oft leicht verzögert nach der Ausführung).
 
         Aktualisiert die Spalten 'commission' und 'currency' in der executions-Tabelle.
+        Dedupliziert identische Wiederholungen (z.B. aus periodischem reqExecutionsAsync).
         """
         exec_id = fill.execution.execId
         commission = Decimal(str(commission_report.commission))
         currency = commission_report.currency
+        report_value = (commission, currency)
+
+        if self._seen_commission_reports.get(exec_id) == report_value:
+            logger.debug(
+                "Duplicate commissionReportEvent ignored",
+                exec_id=exec_id,
+                commission=commission,
+                currency=currency,
+            )
+            return
+
+        self._seen_commission_reports[exec_id] = report_value
 
         logger.info(
             "commissionReportEvent received",
@@ -1323,6 +1337,13 @@ class TwsCallbacksManager:
         )
 
         asyncio.create_task(self._update_commission(exec_id, commission, currency))
+
+    def _evict_seen_commission_report(
+        self, exec_id: str, commission: Decimal, currency: str
+    ) -> None:
+        """Entfernt einen fehlgeschlagenen Kommissions-Cache-Eintrag, damit ein späterer Recovery-Lauf erneut speichern kann."""
+        if self._seen_commission_reports.get(exec_id) == (commission, currency):
+            self._seen_commission_reports.pop(exec_id, None)
 
     async def _try_update_commission_attempt(
         self,
@@ -1353,6 +1374,7 @@ class TwsCallbacksManager:
                     return True
 
             if attempt == max_attempts:
+                self._evict_seen_commission_report(exec_id, commission, currency)
                 logger.warning(
                     "Failed to update commission: execution row not found after maximum retries",
                     exec_id=exec_id,
@@ -1377,6 +1399,7 @@ class TwsCallbacksManager:
                 error=str(exception),
             )
             if attempt == max_attempts:
+                self._evict_seen_commission_report(exec_id, commission, currency)
                 raise
             await asyncio.sleep(retry_delay_s)
             return False

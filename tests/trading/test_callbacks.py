@@ -1241,6 +1241,80 @@ async def test_on_commission_report_dispatches_task(mock_config: Config) -> None
 
 
 @pytest.mark.asyncio
+async def test_on_commission_report_deduplicates_identical_reports(
+    mock_config: Config,
+) -> None:
+    """Verifies identical repeated commissionReportEvent calls are skipped without re-updating DB."""
+    mock_trade = MagicMock()
+    mock_fill = MagicMock()
+    mock_fill.execution.execId = "EXEC-DUP-1"
+    mock_report = MagicMock()
+    mock_report.commission = 1.25
+    mock_report.currency = "USD"
+
+    manager = TwsCallbacksManager(
+        db_factory=AsyncMock(),
+        interactive_brokers=MagicMock(),
+        notifier=MagicMock(),
+        config=mock_config,
+        trigger_settlement_callback=AsyncMock(),
+        handle_retriable_error_callback=AsyncMock(),
+        run_recovery_callback=AsyncMock(),
+        run_reconnect_callback=AsyncMock(),
+    )
+
+    with patch.object(manager, "_update_commission", AsyncMock()) as mock_update:
+        manager.on_commission_report(mock_trade, mock_fill, mock_report)
+        manager.on_commission_report(mock_trade, mock_fill, mock_report)
+        await asyncio.sleep(0.02)
+        mock_update.assert_called_once_with("EXEC-DUP-1", Decimal("1.25"), "USD")
+
+        # Updated commission for the same exec_id must still be processed
+        updated_report = MagicMock()
+        updated_report.commission = 1.50
+        updated_report.currency = "USD"
+        manager.on_commission_report(mock_trade, mock_fill, updated_report)
+        await asyncio.sleep(0.02)
+        assert mock_update.call_count == 2
+        mock_update.assert_called_with("EXEC-DUP-1", Decimal("1.5"), "USD")
+
+
+@pytest.mark.asyncio
+async def test_on_commission_report_evicts_cache_when_db_update_fails(
+    db, mock_config: Config
+) -> None:
+    """Verifies a failed commission DB update evicts the cache entry so a later recovery can retry."""
+    mock_trade = MagicMock()
+    mock_fill = MagicMock()
+    mock_fill.execution.execId = "EXEC-MISSING-1"
+    mock_report = MagicMock()
+    mock_report.commission = 2.0
+    mock_report.currency = "USD"
+
+    async def db_factory():
+        return db
+
+    manager = TwsCallbacksManager(
+        db_factory=db_factory,
+        interactive_brokers=MagicMock(),
+        notifier=MagicMock(),
+        config=mock_config,
+        trigger_settlement_callback=AsyncMock(),
+        handle_retriable_error_callback=AsyncMock(),
+        run_recovery_callback=AsyncMock(),
+        run_reconnect_callback=AsyncMock(),
+    )
+
+    # Prevent db.close() from closing the shared test fixture connection
+    with patch.object(db, "close", AsyncMock()):
+        manager.on_commission_report(mock_trade, mock_fill, mock_report)
+        # Wait for all 5 retry attempts (5 * 0.05s = 0.25s) to exhaust on missing execution row
+        await asyncio.sleep(0.35)
+
+    assert "EXEC-MISSING-1" not in manager._seen_commission_reports
+
+
+@pytest.mark.asyncio
 async def test_cancel_order_in_db_updates_and_notifies(db, mock_config: Config) -> None:
     """Verifies _cancel_order_in_db sets status to Cancelled and sends failed order notification."""
     await db.execute(
