@@ -1207,7 +1207,6 @@ async def test_on_exec_details_dispatches_task(mock_config: Config) -> None:
             "2026-07-24",
             symbol="AAPL",
             local_symbol="AAPL",
-            sec_type="STK",
             trade=mock_trade,
             fill=mock_fill,
         )
@@ -2094,7 +2093,6 @@ async def test_save_execution_accepts_cme_future_root_and_local_symbol(
             "2026-09-28T16:05:45+00:00",
             symbol="MNQ",
             local_symbol="MNQZ6",
-            sec_type="FUT",
         )
 
         # Assert: execution inserted in DB
@@ -2116,7 +2114,6 @@ async def test_save_execution_accepts_cme_future_root_and_local_symbol(
             "2026-09-28T16:06:00+00:00",
             symbol="MNQ",
             local_symbol=None,
-            sec_type="FUT",
         )
 
         # Assert: second execution also inserted

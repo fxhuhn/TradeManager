@@ -524,3 +524,33 @@ async def test_handle_sync_flex_command(mock_config: MagicMock) -> None:
     # 1. Start-Meldung, 2. Ergebnis-Meldung
     assert notifier.send_message.await_count == 2
     flex_sync_cb.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_start_polling_logs_exception_type_when_message_is_empty(
+    mock_config: MagicMock,
+) -> None:
+    """Verifiziert, dass Exceptions ohne Message (z. B. TimeoutError) mit Typnamen geloggt werden."""
+    listener = TelegramCommandListener(
+        config=mock_config,
+        notifier=MagicMock(),
+        container_manager=MagicMock(),
+        trigger_reconnect_callback=AsyncMock(),
+    )
+
+    async def fail_once_then_stop() -> None:
+        listener._is_running = False
+        raise TimeoutError()
+
+    with (
+        patch.object(listener, "_register_bot_commands", AsyncMock()),
+        patch.object(
+            listener, "_fetch_updates", AsyncMock(side_effect=fail_once_then_stop)
+        ),
+        patch("app.services.telegram_bot.asyncio.sleep", AsyncMock()),
+        patch("app.services.telegram_bot.logger") as mock_logger,
+    ):
+        await listener.start_polling()
+
+    mock_logger.warning.assert_called_once()
+    assert mock_logger.warning.call_args.kwargs["error"] == "TimeoutError"

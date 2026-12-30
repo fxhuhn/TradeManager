@@ -17,6 +17,8 @@ from pathlib import Path
 import aiosqlite
 import structlog
 
+from app.services.account_metrics import get_latest_account_metrics
+
 logger = structlog.get_logger()
 
 
@@ -186,41 +188,18 @@ async def generate_system_status_report(
 
             # 4. Aktuelle Kontowerte und Margin abrufen
             account_metrics_report: AccountMetricsReport | None = None
-            metrics_query = """
-                SELECT account_id, net_liquidation, total_cash_value, available_funds,
-                       maint_margin_req, cushion_pct, buying_power, updated_at
-                FROM account_metrics
-                ORDER BY updated_at DESC
-                LIMIT 1
-            """
-            try:
-                async with db.execute(metrics_query) as cursor:
-                    metrics_row = await cursor.fetchone()
-                    if metrics_row:
-                        account_metrics_report = AccountMetricsReport(
-                            account_id=str(metrics_row["account_id"]),
-                            net_liquidation=Decimal(
-                                str(metrics_row["net_liquidation"])
-                            ),
-                            total_cash_value=Decimal(
-                                str(metrics_row["total_cash_value"])
-                            ),
-                            available_funds=Decimal(
-                                str(metrics_row["available_funds"])
-                            ),
-                            maint_margin_req=Decimal(
-                                str(metrics_row["maint_margin_req"])
-                            ),
-                            cushion_pct=Decimal(str(metrics_row["cushion_pct"])),
-                            buying_power=Decimal(str(metrics_row["buying_power"])),
-                            updated_at=str(metrics_row["updated_at"]),
-                        )
-            except Exception as metrics_error:
-                logger.debug(
-                    "Could not load account_metrics for status report",
-                    error=str(metrics_error),
+            snapshot = await get_latest_account_metrics(db)
+            if snapshot is not None:
+                account_metrics_report = AccountMetricsReport(
+                    account_id=snapshot.account_id,
+                    net_liquidation=snapshot.net_liquidation,
+                    total_cash_value=snapshot.total_cash_value,
+                    available_funds=snapshot.available_funds,
+                    maint_margin_req=snapshot.maint_margin_req,
+                    cushion_pct=snapshot.cushion_pct,
+                    buying_power=snapshot.buying_power,
+                    updated_at=snapshot.updated_at or "",
                 )
-                account_metrics_report = None
 
         return SystemStatusReport(
             db_accessible=True,

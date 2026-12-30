@@ -101,12 +101,15 @@ class TelegramCommandListener:
                 self._is_running = False
                 break
             except Exception as exception:
+                raw_error = (
+                    f"{type(exception).__name__}: {exception}"
+                    if str(exception)
+                    else type(exception).__name__
+                )
                 sanitized_error = (
-                    str(exception).replace(
-                        self._config.telegram.bot_token, "***REDACTED***"
-                    )
+                    raw_error.replace(self._config.telegram.bot_token, "***REDACTED***")
                     if self._config.telegram.bot_token
-                    else str(exception)
+                    else raw_error
                 )
                 logger.warning(
                     "Error in Telegram command polling loop",

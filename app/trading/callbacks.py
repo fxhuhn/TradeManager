@@ -1194,7 +1194,6 @@ class TwsCallbacksManager:
                 executed_at,
                 symbol=symbol,
                 local_symbol=local_symbol,
-                sec_type=sec_type,
                 trade=trade,
                 fill=fill,
             )
@@ -1231,7 +1230,6 @@ class TwsCallbacksManager:
         executed_at: object,
         symbol: str | None = None,
         local_symbol: str | None = None,
-        sec_type: str | None = None,
         trade: object = None,
         fill: object = None,
     ) -> None:

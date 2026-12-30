@@ -18,6 +18,7 @@ import aiosqlite
 import structlog
 
 from app.core.db import transaction
+from app.core.models import parse_positive_decimal
 from app.services.notifier import TelegramNotifier, build_tree_message
 from app.trading.order_builder import get_contract_multiplier
 
@@ -125,6 +126,23 @@ async def _has_existing_settlement(
         return row is not None
 
 
+def _calculate_weighted_target_price(
+    entry_executions: list[ExecutionTuple],
+) -> Decimal | None:
+    """Berechnet den volumen-gewichteten Target-Preis über alle Entry-Legs mit Limit."""
+    weighted_target_sum = Decimal("0.0")
+    weighted_target_qty = Decimal("0.0")
+    for execution in entry_executions:
+        if execution.target_price is not None and execution.target_price > Decimal(
+            "0.0"
+        ):
+            weighted_target_sum += execution.quantity * execution.target_price
+            weighted_target_qty += execution.quantity
+    if weighted_target_qty <= Decimal("0.0"):
+        return None
+    return weighted_target_sum / weighted_target_qty
+
+
 async def _fetch_settlement_data(
     db: aiosqlite.Connection, trade_group_id: str
 ) -> SettlementInput | None:
@@ -140,7 +158,6 @@ async def _fetch_settlement_data(
     entry_executions: list[ExecutionTuple] = []
     exit_executions: list[ExecutionTuple] = []
     total_commissions = Decimal("0.0")
-    entry_target_price: Decimal | None = None
     entry_action = "BUY"
     entry_sec_type = "STK"
     entry_symbol = ""
@@ -155,31 +172,25 @@ async def _fetch_settlement_data(
                 if row["commission"] is not None
                 else Decimal("0.0")
             )
-
             total_commissions += commission
+            row_keys = row.keys()
 
             if role == "ENTRY":
-                parsed_target: Decimal | None = None
-                if row["target_price"] is not None:
-                    pt = Decimal(str(row["target_price"]))
-                    if pt > Decimal("0.0"):
-                        parsed_target = pt
-
                 entry_executions.append(
                     ExecutionTuple(
                         quantity=quantity,
                         price=price,
-                        target_price=parsed_target,
+                        target_price=parse_positive_decimal(row["target_price"]),
                     )
                 )
                 entry_action = row["action"]
-                if "sec_type" in row.keys() and row["sec_type"]:
+                if "sec_type" in row_keys and row["sec_type"]:
                     entry_sec_type = str(row["sec_type"])
-                if "symbol" in row.keys() and row["symbol"]:
+                if "symbol" in row_keys and row["symbol"]:
                     entry_symbol = str(row["symbol"])
             elif role in ("SL", "TP", "EXIT"):
                 exit_executions.append(ExecutionTuple(quantity=quantity, price=price))
-                if not entry_symbol and "symbol" in row.keys() and row["symbol"]:
+                if not entry_symbol and "symbol" in row_keys and row["symbol"]:
                     entry_symbol = str(row["symbol"])
 
     if not entry_executions:
@@ -195,40 +206,15 @@ async def _fetch_settlement_data(
         )
         return None
 
-    # Volumen-gewichteter Target-Preis über alle Entry-Legs mit Limit
-    weighted_target_sum = sum(
-        (
-            e.quantity * e.target_price
-            for e in entry_executions
-            if e.target_price is not None and e.target_price > Decimal("0.0")
-        ),
-        Decimal("0.0"),
-    )
-    weighted_target_qty = sum(
-        (
-            e.quantity
-            for e in entry_executions
-            if e.target_price is not None and e.target_price > Decimal("0.0")
-        ),
-        Decimal("0.0"),
-    )
-    entry_target_price = (
-        (weighted_target_sum / weighted_target_qty)
-        if weighted_target_qty > Decimal("0.0")
-        else None
-    )
-
-    multiplier = get_contract_multiplier(entry_symbol, sec_type=entry_sec_type)
-
     return SettlementInput(
         entry_executions=entry_executions,
         exit_executions=exit_executions,
-        entry_target_price=entry_target_price,
+        entry_target_price=_calculate_weighted_target_price(entry_executions),
         entry_action=entry_action,
         total_commissions=total_commissions,
         entry_sec_type=entry_sec_type,
         symbol=entry_symbol,
-        multiplier=multiplier,
+        multiplier=get_contract_multiplier(entry_symbol, sec_type=entry_sec_type),
     )
 
 
@@ -384,94 +370,63 @@ class SettlementOutput:
     net_profit_loss: Decimal
 
 
+def _calculate_vwap(executions: list[ExecutionTuple]) -> tuple[Decimal, Decimal]:
+    """Berechnet (Gesamtmenge, volumen-gewichteten Durchschnittspreis) als Decimal."""
+    total_quantity = sum((e.quantity for e in executions), Decimal("0.0"))
+    if total_quantity <= Decimal("0.0"):
+        return total_quantity, Decimal("0.0")
+    total_value = sum((e.quantity * e.price for e in executions), Decimal("0.0"))
+    return total_quantity, total_value / total_quantity
+
+
+def _calculate_entry_slippage(
+    inputs: SettlementInput,
+    avg_entry_price: Decimal,
+    direction: Decimal,
+) -> Decimal:
+    """Berechnet die gerichtete Entry-Slippage (> 0 = Vorteil, < 0 = Nachteil)."""
+    if inputs.entry_sec_type == "FUT":
+        return Decimal("0.0")
+
+    target_legs = [
+        execution
+        for execution in inputs.entry_executions
+        if execution.target_price is not None
+        and execution.target_price > Decimal("0.0")
+    ]
+    if target_legs:
+        target_legs_qty = sum((e.quantity for e in target_legs), Decimal("0.0"))
+        if target_legs_qty <= Decimal("0.0"):
+            return Decimal("0.0")
+        weighted_slip_sum = sum(
+            (
+                direction * (e.target_price - e.price) * e.quantity
+                for e in target_legs
+                if e.target_price is not None
+            ),
+            Decimal("0.0"),
+        )
+        return weighted_slip_sum / target_legs_qty
+
+    if inputs.entry_target_price is not None and inputs.entry_target_price > Decimal(
+        "0.0"
+    ):
+        return direction * (inputs.entry_target_price - avg_entry_price)
+
+    return Decimal("0.0")
+
+
 def calculate_settlement(inputs: SettlementInput) -> SettlementOutput:
     """
     Führt die mathematische Settlement-Berechnung (VWAP, Slippage, PnL) durch.
 
     Diese Funktion ist pure: Sie enthält keinerlei Seiteneffekte (Datenbank, I/O, etc.).
     """
-    entry_sum_quantity = sum(
-        (execution.quantity for execution in inputs.entry_executions), Decimal("0.0")
-    )
-    entry_sum_value = sum(
-        (execution.quantity * execution.price for execution in inputs.entry_executions),
-        Decimal("0.0"),
-    )
-    avg_entry_price = (
-        entry_sum_value / entry_sum_quantity
-        if entry_sum_quantity > Decimal("0.0")
-        else Decimal("0.0")
-    )
-
-    exit_sum_quantity = sum(
-        (execution.quantity for execution in inputs.exit_executions), Decimal("0.0")
-    )
-    exit_sum_value = sum(
-        (execution.quantity * execution.price for execution in inputs.exit_executions),
-        Decimal("0.0"),
-    )
-    avg_exit_price = (
-        exit_sum_value / exit_sum_quantity
-        if exit_sum_quantity > Decimal("0.0")
-        else Decimal("0.0")
-    )
-
-    # Slippage-Berechnung
-    if inputs.entry_sec_type == "FUT":
-        price_diff_slippage = Decimal("0.0")
-    else:
-        # Prüfe, ob Executions individuelle Target-Preise besitzen
-        has_tuple_targets = any(
-            e.target_price is not None and e.target_price > Decimal("0.0")
-            for e in inputs.entry_executions
-        )
-        if has_tuple_targets:
-            # Berechne volumen-gewichtete Slippage ausschließlich über die Legs mit Target-Preis
-            target_legs_qty = sum(
-                (
-                    e.quantity
-                    for e in inputs.entry_executions
-                    if e.target_price is not None and e.target_price > Decimal("0.0")
-                ),
-                Decimal("0.0"),
-            )
-            if target_legs_qty > Decimal("0.0"):
-                if inputs.entry_action == "BUY":
-                    weighted_slip_sum = sum(
-                        (
-                            (e.target_price - e.price) * e.quantity
-                            for e in inputs.entry_executions
-                            if e.target_price is not None
-                            and e.target_price > Decimal("0.0")
-                        ),
-                        Decimal("0.0"),
-                    )
-                else:
-                    weighted_slip_sum = sum(
-                        (
-                            (e.price - e.target_price) * e.quantity
-                            for e in inputs.entry_executions
-                            if e.target_price is not None
-                            and e.target_price > Decimal("0.0")
-                        ),
-                        Decimal("0.0"),
-                    )
-                price_diff_slippage = weighted_slip_sum / target_legs_qty
-            else:
-                price_diff_slippage = Decimal("0.0")
-        elif (
-            inputs.entry_target_price is not None
-            and inputs.entry_target_price > Decimal("0.0")
-        ):
-            if inputs.entry_action == "BUY":
-                price_diff_slippage = inputs.entry_target_price - avg_entry_price
-            else:
-                price_diff_slippage = avg_entry_price - inputs.entry_target_price
-        else:
-            price_diff_slippage = Decimal("0.0")
-
+    entry_sum_quantity, avg_entry_price = _calculate_vwap(inputs.entry_executions)
+    _, avg_exit_price = _calculate_vwap(inputs.exit_executions)
     direction = Decimal("1") if inputs.entry_action == "BUY" else Decimal("-1")
 
+    price_diff_slippage = _calculate_entry_slippage(inputs, avg_entry_price, direction)
     gross_profit_loss = (
         direction
         * (avg_exit_price - avg_entry_price)
