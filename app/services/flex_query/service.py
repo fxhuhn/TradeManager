@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from ib_async import IB
 
     from app.core.config import FlexQueryConfig
+    from app.core.models import CashLedgerRow
     from app.services.flex_query.client import FlexWebServiceClient
     from app.services.notifier import TelegramNotifier
 
@@ -497,6 +498,8 @@ class FlexReconciliationService:
             ON CONFLICT (account_id, external_reference_id, category, status) DO NOTHING
         """
 
+        inserted_rows: list[CashLedgerRow] = []
+
         async with transaction(self._db):
             for row in ledger_rows:
                 cursor = await self._db.execute(
@@ -520,6 +523,7 @@ class FlexReconciliationService:
                 )
                 if cursor.rowcount > 0:
                     inserted_count += 1
+                    inserted_rows.append(row)
                     if row.trade_group_id is not None:
                         allocated_to_trades_count += 1
                         total_trade_adjustments_base += row.amount_in_base
@@ -528,6 +532,24 @@ class FlexReconciliationService:
                         total_account_expenses_base += row.amount_in_base
                 else:
                     skipped_duplicate_count += 1
+
+        for inserted_row in inserted_rows:
+            allocation_scope = (
+                "TRADE" if inserted_row.trade_group_id is not None else "ACCOUNT"
+            )
+            logger.info(
+                "Flex Cash-Ledger gebucht [%s]: date=%s | symbol=%s | group=%s | category=%s | amount=%s %s (base=%s) | status=%s | desc=%s",
+                allocation_scope,
+                inserted_row.effective_date,
+                inserted_row.symbol or "-",
+                inserted_row.trade_group_id or "-",
+                inserted_row.category,
+                inserted_row.amount,
+                inserted_row.currency,
+                inserted_row.amount_in_base,
+                inserted_row.status,
+                inserted_row.description,
+            )
 
         # Trades abgleichen (fehlende Ausführungen nachbuchen & abrechnen)
         reconciled_trades_count, settled_trades_count = await self.reconcile_trades(

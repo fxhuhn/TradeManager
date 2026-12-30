@@ -352,3 +352,94 @@ async def test_reconcile_trades_continues_when_ib_positions_raises(
 
     assert (reconciled, settled) == (0, 0)
     mock_ib.positions.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_from_xml_logs_only_newly_inserted_cash_ledger_rows(
+    memory_db: aiosqlite.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verifiziert Einzel-Logging neu verbuchter cash_ledger-Zeilen ohne Duplikate und ohne account_id."""
+    await memory_db.execute(
+        """
+        INSERT INTO orders (
+            order_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, status, transmitted_at
+        ) VALUES (
+            501, 'TG_DIV_AAPL', 'U1234567', 'ENTRY',
+            'AAPL', 'STK', 'SMART', 'BUY', 10, 'MKT', 'Filled', '2026-09-01T14:30:00+00:00'
+        )
+        """
+    )
+    await memory_db.commit()
+
+    xml_payload = """
+    <FlexQueryResponse>
+        <FlexStatements>
+            <FlexStatement accountId="U1234567" fromDate="20260901" toDate="20260910">
+                <CashTransactions>
+                    <CashTransaction
+                        symbol="AAPL"
+                        type="Dividends"
+                        amount="2.50"
+                        currency="USD"
+                        fxRateToBase="1.0"
+                        dateTime="20260905"
+                        description="AAPL Cash Dividend"
+                        transactionID="DIV-001"
+                    />
+                    <CashTransaction
+                        symbol="AAPL"
+                        type="Withholding Tax"
+                        amount="-0.35"
+                        currency="USD"
+                        fxRateToBase="1.0"
+                        dateTime="20260905"
+                        description="AAPL US Tax"
+                        transactionID="TAX-001"
+                    />
+                </CashTransactions>
+            </FlexStatement>
+        </FlexStatements>
+    </FlexQueryResponse>
+    """
+
+    service = FlexReconciliationService(
+        db=memory_db,
+        config=FlexQueryConfig(token="test", query_id="12345"),
+    )
+
+    with caplog.at_level("INFO", logger="app.services.flex_query.service"):
+        first_report = await service.reconcile_from_xml(xml_payload)
+
+    assert first_report.inserted_count == 2
+    booking_logs = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Flex Cash-Ledger gebucht" in rec.getMessage()
+    ]
+    assert len(booking_logs) == 2
+    assert any(
+        "[TRADE]" in msg
+        and "symbol=AAPL" in msg
+        and "group=TG_DIV_AAPL" in msg
+        and "category=DIVIDEND" in msg
+        and "base=2.50" in msg
+        and "AAPL Cash Dividend" in msg
+        for msg in booking_logs
+    )
+    assert any(
+        "[TRADE]" in msg and "category=WITHHOLDING_TAX" in msg and "base=-0.35" in msg
+        for msg in booking_logs
+    )
+    assert all("U1234567" not in msg for msg in booking_logs)
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="app.services.flex_query.service"):
+        second_report = await service.reconcile_from_xml(xml_payload)
+
+    assert second_report.inserted_count == 0
+    assert second_report.skipped_duplicate_count == 2
+    assert not any(
+        "Flex Cash-Ledger gebucht" in rec.getMessage() for rec in caplog.records
+    )
