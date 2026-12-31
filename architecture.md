@@ -218,6 +218,7 @@ This section provides a detailed reference of all public classes and functions i
   - `send_archived_error_alert` (Method)
   - `send_daily_summary` (Method)
   - `send_flex_reconciliation_summary` (Method)
+  - `send_flex_sync_error` (Method)
 
 ### 4.9 Module: `app.services.container_manager`
 - `ContainerStatusReport` (Class): Dataclass encapsulating container execution and health status.

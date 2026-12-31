@@ -55,12 +55,26 @@ async def test_request_reference_code_success(flex_config: FlexQueryConfig) -> N
 
 
 @pytest.mark.asyncio
-async def test_request_reference_code_auth_error(flex_config: FlexQueryConfig) -> None:
+@pytest.mark.parametrize(
+    ("error_code", "error_message"),
+    [
+        ("1012", "Token has expired."),
+        ("1015", "Token is invalid."),
+        ("1017", "Reference code is invalid."),
+        ("1018", "Too many requests / invalid token."),
+    ],
+)
+async def test_request_reference_code_auth_error(
+    flex_config: FlexQueryConfig,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """Verifies that IBKR Flex authentication and token expiry codes raise FlexQueryAuthError."""
     client = FlexWebServiceClient(flex_config)
-    error_xml = """<FlexStatementResponse timestamp="25 September, 2026 10:00 AM EDT">
-        <Status>Warn</Status>
-        <ErrorCode>1018</ErrorCode>
-        <ErrorMessage>Token has expired.</ErrorMessage>
+    error_xml = f"""<FlexStatementResponse timestamp="25 September, 2026 10:00 AM EDT">
+        <Status>Fail</Status>
+        <ErrorCode>{error_code}</ErrorCode>
+        <ErrorMessage>{error_message}</ErrorMessage>
     </FlexStatementResponse>"""
 
     with patch("aiohttp.ClientSession.get") as mock_get:
@@ -68,7 +82,7 @@ async def test_request_reference_code_auth_error(flex_config: FlexQueryConfig) -
         mock_ctx.__aenter__.return_value = _mock_response(200, error_xml)
         mock_get.return_value = mock_ctx
 
-        with pytest.raises(FlexQueryAuthError, match="Token has expired"):
+        with pytest.raises(FlexQueryAuthError, match=error_code):
             await client.request_reference_code()
 
 

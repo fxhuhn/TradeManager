@@ -1819,3 +1819,126 @@ async def test_wait_reconnect_interval_handles_timeout(
 
     # Act & Assert (timeout passes cleanly)
     await orchestrator._wait_reconnect_interval(current_delay=0.001)
+
+
+@pytest.mark.asyncio
+async def test_flex_query_sync_loop_alerts_once_on_expired_token_and_redacts_secret(
+    test_config: Config, tmp_path: Path
+) -> None:
+    """Verifies that flex_query_sync_loop sends a single daily Telegram alert on FlexQueryAuthError and redacts tokens."""
+    # Arrange
+    from dataclasses import replace
+
+    from app.services.flex_query.client import FlexQueryAuthError
+
+    flex_enabled_config = replace(
+        test_config,
+        flex_query=replace(
+            test_config.flex_query,
+            enabled=True,
+            token="SUPER_SECRET_FLEX_TOKEN",
+            query_id="999999",
+            sync_time_utc="00:00",
+        ),
+    )
+    mock_notifier = MagicMock()
+    mock_notifier.is_active = True
+    mock_notifier.send_flex_sync_error = AsyncMock(return_value=True)
+
+    orchestrator = TradingSystemOrchestrator(
+        root_directory_path=tmp_path,
+        database_path=tmp_path / "trading.db",
+        config=flex_enabled_config,
+        notifier=mock_notifier,
+        interactive_brokers=MagicMock(),
+        queue=asyncio.Queue(),
+    )
+
+    sleep_calls = 0
+
+    async def fake_sleep(_seconds: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 2:
+            orchestrator.shutdown_event.set()
+
+    # Act
+    with (
+        patch.object(
+            orchestrator,
+            "run_flex_sync_callback",
+            AsyncMock(
+                side_effect=FlexQueryAuthError(
+                    "IBKR Flex Auth-Fehler (1012): Token SUPER_SECRET_FLEX_TOKEN expired"
+                )
+            ),
+        ) as mock_sync,
+        patch("app.main.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        await orchestrator.flex_query_sync_loop()
+
+    # Assert: Only attempted once today (no 5-min spam) and alert sent once with redacted token
+    mock_sync.assert_awaited_once()
+    mock_notifier.send_flex_sync_error.assert_awaited_once()
+    alert_kwargs = mock_notifier.send_flex_sync_error.call_args.kwargs
+    assert alert_kwargs["is_auth_error"] is True
+    assert "SUPER_SECRET_FLEX_TOKEN" not in alert_kwargs["error_message"]
+    assert "***REDACTED***" in alert_kwargs["error_message"]
+
+
+@pytest.mark.asyncio
+async def test_flex_query_sync_loop_deduplicates_transient_error_alerts_while_retrying(
+    test_config: Config, tmp_path: Path
+) -> None:
+    """Verifies that transient Flex sync errors retry but only send one Telegram alert per day."""
+    # Arrange
+    from dataclasses import replace
+
+    flex_enabled_config = replace(
+        test_config,
+        flex_query=replace(
+            test_config.flex_query,
+            enabled=True,
+            token="FLEX_TOKEN_123",
+            query_id="999999",
+            sync_time_utc="00:00",
+        ),
+    )
+    mock_notifier = MagicMock()
+    mock_notifier.is_active = True
+    mock_notifier.send_flex_sync_error = AsyncMock(return_value=True)
+
+    orchestrator = TradingSystemOrchestrator(
+        root_directory_path=tmp_path,
+        database_path=tmp_path / "trading.db",
+        config=flex_enabled_config,
+        notifier=mock_notifier,
+        interactive_brokers=MagicMock(),
+        queue=asyncio.Queue(),
+    )
+
+    sleep_calls = 0
+
+    async def fake_sleep(_seconds: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls >= 2:
+            orchestrator.shutdown_event.set()
+
+    # Act
+    with (
+        patch.object(
+            orchestrator,
+            "run_flex_sync_callback",
+            AsyncMock(side_effect=RuntimeError("Temporary network hiccup")),
+        ) as mock_sync,
+        patch("app.main.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        await orchestrator.flex_query_sync_loop()
+
+    # Assert: Retried twice, but Telegram alert sent only once for the day
+    assert mock_sync.await_count == 2
+    mock_notifier.send_flex_sync_error.assert_awaited_once()
+    alert_kwargs = mock_notifier.send_flex_sync_error.call_args.kwargs
+    assert alert_kwargs["is_auth_error"] is False
+    assert "Temporary network hiccup" in alert_kwargs["error_message"]

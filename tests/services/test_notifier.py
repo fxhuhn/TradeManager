@@ -1175,3 +1175,50 @@ def test_format_flex_reconciliation_rows() -> None:
     assert "Trade-Abgleich" in row_keys
     trade_row = next(v for k, v in rows if k == "Trade-Abgleich")
     assert "2 Fills abgeglichen (2 abgewickelt)" in trade_row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_auth_error", "expected_title", "expected_emoji", "expected_detail"),
+    [
+        (
+            True,
+            "IBKR FLEX TOKEN ABGELAUFEN / UNGÜLTIG",
+            "🚨",
+            "IBKR Client Portal",
+        ),
+        (
+            False,
+            "IBKR FLEX SYNC FEHLGESCHLAGEN",
+            "⚠️",
+            "Automatischer Retry",
+        ),
+    ],
+)
+async def test_send_flex_sync_error_formats_auth_and_generic_alerts(
+    mock_config: MagicMock,
+    is_auth_error: bool,
+    expected_title: str,
+    expected_emoji: str,
+    expected_detail: str,
+) -> None:
+    """Verifies that send_flex_sync_error renders distinct auth and transient alerts."""
+    # Arrange
+    notifier = TelegramNotifier(mock_config)
+
+    # Act
+    with patch.object(notifier, "send_message", new_callable=AsyncMock) as mock_send:
+        mock_send.return_value = True
+        result = await notifier.send_flex_sync_error(
+            error_message="IBKR Flex Auth-Fehler (1012): Token <expired>",
+            is_auth_error=is_auth_error,
+        )
+
+    # Assert
+    assert result is True
+    mock_send.assert_called_once()
+    sent_text = mock_send.call_args[0][0]
+    assert expected_emoji in sent_text
+    assert expected_title in sent_text
+    assert expected_detail in sent_text
+    assert "&lt;expired&gt;" in sent_text

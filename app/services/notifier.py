@@ -8,6 +8,7 @@ unter Einhaltung der API-Rate-Limits.
 from __future__ import annotations
 
 import asyncio
+import html
 import re
 import time
 from collections.abc import Sequence
@@ -949,5 +950,37 @@ class TelegramNotifier:
             context=f"{report.from_date} - {report.to_date}",
             emoji="📑",
             rows=rows,
+        )
+        return await self.send_message(message)
+
+    async def send_flex_sync_error(
+        self,
+        error_message: str,
+        is_auth_error: bool = False,
+    ) -> bool:
+        """Sendet einen Alarm bei fehlgeschlagenem automatischem Flex-Query-Sync."""
+        clean_error = html.escape(_clean_html_text(error_message[:300]))
+        if is_auth_error:
+            title = "IBKR FLEX TOKEN ABGELAUFEN / UNGÜLTIG"
+            emoji = "🚨"
+            action_row = (
+                "Aktion",
+                "Neuen Flex-Token im IBKR Client Portal generieren und in .env hinterlegen.",
+            )
+        else:
+            title = "IBKR FLEX SYNC FEHLGESCHLAGEN"
+            emoji = "⚠️"
+            action_row = (
+                "Status",
+                "Automatischer Retry erfolgt im nächsten Zyklus.",
+            )
+
+        message = build_tree_message(
+            title=title,
+            emoji=emoji,
+            rows=[
+                ("Fehler", f"<code>{clean_error}</code>"),
+                action_row,
+            ],
         )
         return await self.send_message(message)

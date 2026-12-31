@@ -33,6 +33,7 @@ from app.services.container_manager import (
     ContainerStatusReport,
     DockerContainerManager,
 )
+from app.services.flex_query.client import FlexQueryAuthError
 from app.services.importer import csv_directory_watcher
 from app.services.market_schedule import MarketScheduleService
 from app.services.notifier import TelegramNotifier, build_tree_message
@@ -750,6 +751,35 @@ class TradingSystemOrchestrator:
 
             await asyncio.sleep(self.config.app.db_backup_interval_s)
 
+    def _sanitize_flex_error(self, error: Exception) -> str:
+        """Entfernt sensible Tokens aus Flex-Query-Fehlermeldungen."""
+        message = str(error)
+        if self.config.flex_query.token:
+            message = message.replace(self.config.flex_query.token, "***REDACTED***")
+        if self.config.telegram.bot_token:
+            message = message.replace(self.config.telegram.bot_token, "***REDACTED***")
+        return message
+
+    async def _notify_flex_sync_error(
+        self,
+        error_message: str,
+        *,
+        is_auth_error: bool,
+    ) -> None:
+        """Sendet sicher einen Telegram-Alert bei fehlgeschlagenem Flex-Query-Sync."""
+        if not self.notifier.is_active:
+            return
+        try:
+            await self.notifier.send_flex_sync_error(
+                error_message=error_message,
+                is_auth_error=is_auth_error,
+            )
+        except Exception as notify_error:
+            logger.warning(
+                "Failed to send Flex Query error alert via Telegram",
+                error=str(notify_error),
+            )
+
     async def flex_query_sync_loop(self) -> None:
         """Periodische Hintergrundaufgabe zum automatischen Abruf des Flex Query Statements.
 
@@ -766,8 +796,10 @@ class TradingSystemOrchestrator:
         )
 
         last_synced_date = ""
+        last_alerted_date = ""
 
         while not self.shutdown_event.is_set():
+            today_str = datetime.now(UTC).strftime("%Y-%m-%d")
             try:
                 now_utc = datetime.now(UTC)
                 today_str = now_utc.strftime("%Y-%m-%d")
@@ -787,8 +819,27 @@ class TradingSystemOrchestrator:
             except asyncio.CancelledError:
                 logger.info("Flex Query sync loop cancelled.")
                 break
+            except FlexQueryAuthError as auth_error:
+                sanitized_error = self._sanitize_flex_error(auth_error)
+                logger.error(
+                    "Flex Query authentication failed (expired or invalid token)",
+                    error=sanitized_error,
+                )
+                if last_alerted_date != today_str:
+                    await self._notify_flex_sync_error(
+                        sanitized_error, is_auth_error=True
+                    )
+                    last_alerted_date = today_str
+                last_synced_date = today_str
+                await asyncio.sleep(300.0)
             except Exception as loop_error:
-                logger.error("Error in Flex Query sync loop: %s", loop_error)
+                sanitized_error = self._sanitize_flex_error(loop_error)
+                logger.error("Error in Flex Query sync loop: %s", sanitized_error)
+                if last_alerted_date != today_str:
+                    await self._notify_flex_sync_error(
+                        sanitized_error, is_auth_error=False
+                    )
+                    last_alerted_date = today_str
                 await asyncio.sleep(300.0)
 
     async def _execute_heartbeat_cycle(self) -> None:

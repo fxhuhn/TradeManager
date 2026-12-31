@@ -25,7 +25,7 @@ class FlexQueryError(Exception):
 
 
 class FlexQueryAuthError(FlexQueryError):
-    """Ungültiger oder abgelaufener API-Token (z. B. Error 1018)."""
+    """Ungültiger oder abgelaufener API-Token (z. B. Error 1012, 1015, 1017, 1018)."""
 
 
 class FlexQueryRateLimitError(FlexQueryError):
@@ -164,7 +164,7 @@ class FlexWebServiceClient:
             else ""
         )
 
-        if error_code in ("1018", "1017", "1015"):
+        if error_code in ("1012", "1015", "1017", "1018"):
             raise FlexQueryAuthError(
                 f"IBKR Flex Auth-Fehler ({error_code}): {error_message}"
             )
