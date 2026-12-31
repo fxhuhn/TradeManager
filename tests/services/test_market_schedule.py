@@ -155,3 +155,133 @@ async def test_weekend_closed_suppresses_telegram_holiday_alert_while_weekday_ho
     friday = await service.get_schedule("US_EQUITY", target_date=date(2026, 12, 25))
     assert friday.is_closed is True
     assert mock_notifier.send_message.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_market_schedule_xetra_anchor_and_edge_cases() -> None:
+    """Verifies XETRA anchor contract, empty details, timeouts, exceptions, and partial cache lookups."""
+    from unittest.mock import patch
+
+    from app.services.market_schedule import (
+        _build_anchor_contract,
+        _format_local_and_berlin_time,
+        _select_contract_details_for_market,
+    )
+
+    # 1. XETRA anchor & None time formatting
+    xetra_contract = _build_anchor_contract("XETRA")
+    assert xetra_contract.symbol == "SAP"
+    assert xetra_contract.primaryExchange == "IBIS2"
+    assert _format_local_and_berlin_time(None) == "—"
+
+    # 2. _select_contract_details_for_market edge cases
+    assert (
+        _select_contract_details_for_market("US_EQUITY", [], date(2026, 10, 1)) is None
+    )
+    blank_details = _make_contract_details("   ", "US/Eastern", expiry="20261218")
+    assert (
+        _select_contract_details_for_market(
+            "US_EQUITY", [blank_details], date(2026, 10, 1)
+        )
+        is blank_details
+    )
+    bad_expiry = _make_contract_details(
+        "20261001:0830-20261001:1500", "US/Central", expiry="BADDATE"
+    )
+    no_contract = SimpleNamespace(
+        contract=None,
+        liquidHours="20261001:0830-20261001:1500",
+        timeZoneId="US/Central",
+    )
+    assert (
+        _select_contract_details_for_market(
+            "CME_EQUITY_INDEX",
+            [no_contract, blank_details, bad_expiry],
+            date(2026, 10, 1),
+        )
+        is no_contract
+    )
+
+    # 3. Timeout, generic exception, unknown timezone fallback, and unparseable liquidHours
+    mock_ib = MagicMock()
+    mock_ib.isConnected.return_value = True
+    mock_notifier = MagicMock()
+    mock_notifier.is_active = True
+    mock_notifier.send_message = AsyncMock(side_effect=RuntimeError("Telegram fail"))
+
+    service = MarketScheduleService(
+        mock_ib,
+        notifier=mock_notifier,
+        timeout_seconds=0.1,
+        fallback_retry_seconds=10.0,
+    )
+
+    # Timeout -> fallback cached
+    mock_ib.reqContractDetailsAsync = AsyncMock(side_effect=TimeoutError("timeout"))
+    sched_timeout = await service.get_schedule(
+        "US_EQUITY", target_date=date(2026, 10, 2)
+    )
+    assert sched_timeout.source == "DETERMINISTIC_FALLBACK"
+
+    # Generic error on XETRA
+    mock_ib.reqContractDetailsAsync = AsyncMock(side_effect=RuntimeError("boom"))
+    sched_err = await service.get_schedule("XETRA", target_date=date(2026, 10, 2))
+    assert sched_err.source == "DETERMINISTIC_FALLBACK"
+
+    # Unknown timezone + unparseable date -> fallback
+    mock_ib.reqContractDetailsAsync = AsyncMock(
+        return_value=[_make_contract_details("20261099:INVALID", "Mars/Olympus")]
+    )
+    sched_bad = await service.get_schedule(
+        "CME_EQUITY_INDEX", target_date=date(2026, 10, 2)
+    )
+    assert sched_bad.source == "DETERMINISTIC_FALLBACK"
+
+    # 4. Provisional fallback cache refresh after fallback_retry_seconds elapses
+    with patch(
+        "app.services.market_schedule.monotonic_clock.monotonic", return_value=10**9
+    ):
+        mock_ib.reqContractDetailsAsync = AsyncMock(
+            return_value=[
+                _make_contract_details("20261224:0930-20261224:1600", "US/Eastern")
+            ]
+        )
+        # Early-close guard tightens 16:00 -> 13:00 (IBKR_PLUS_GUARD) and survives Telegram failure
+        refreshed = await service.get_schedule(
+            "US_EQUITY", target_date=date(2026, 12, 24)
+        )
+        assert refreshed.source == "IBKR_PLUS_GUARD"
+        assert mock_notifier.send_message.await_count == 1
+
+    # 5. get_cached_schedule partial cache (only US or only CME or both)
+    service_partial = MarketScheduleService(mock_ib)
+    assert (
+        service_partial.get_cached_schedule(
+            "MESZ6", "FUT", target_date=date(2026, 10, 5)
+        )
+        is None
+    )
+    mock_ib.isConnected.return_value = False
+    await service_partial.get_schedule("US_EQUITY", target_date=date(2026, 10, 5))
+    us_only = service_partial.get_cached_schedule(
+        "MESZ6", "FUT", target_date=date(2026, 10, 5)
+    )
+    assert us_only is not None
+    await service_partial.get_schedule(
+        "CME_EQUITY_INDEX", target_date=date(2026, 10, 5)
+    )
+    both_cached = service_partial.get_cached_schedule(
+        "MESZ6", "FUT", target_date=date(2026, 10, 5)
+    )
+    assert both_cached is not None
+
+    # 6. get_effective_schedule_for_order for STK & warmup_today exception handling
+    stk_sched = await service_partial.get_effective_schedule_for_order(
+        "AAPL", "STK", target_date=date(2026, 10, 5)
+    )
+    assert stk_sched.market == "US_EQUITY"
+
+    with patch.object(
+        service_partial, "get_schedule", side_effect=RuntimeError("warmup err")
+    ):
+        await service_partial.warmup_today()

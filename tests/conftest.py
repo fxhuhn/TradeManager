@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import aiosqlite
 import pytest
@@ -18,12 +19,18 @@ from app.core.config import (
 
 
 @pytest.fixture
-async def db() -> AsyncIterator[aiosqlite.Connection]:
+def db_uri() -> str:
+    """Eindeutige Shared-Memory-URI pro Test für vollständige Isolation und Parallelisierbarkeit."""
+    return f"file:tm_test_{uuid4().hex}?mode=memory&cache=shared"
+
+
+@pytest.fixture
+async def db(db_uri: str) -> AsyncIterator[aiosqlite.Connection]:
     """
     Shared-Cache-URI: Erlaubt mehreren concurrent Connections Zugriff auf dieselbe
-    In-Memory-Datenbank. Ideal für asynchrone Integrationstests.
+    isolierte In-Memory-Datenbank. Ideal für asynchrone Integrationstests.
     """
-    connection = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
+    connection = await aiosqlite.connect(db_uri, uri=True)
     connection.row_factory = aiosqlite.Row
 
     # Wichtige PRAGMAs konfigurieren
@@ -42,6 +49,23 @@ async def db() -> AsyncIterator[aiosqlite.Connection]:
 
     yield connection
     await connection.close()
+
+
+@pytest.fixture
+def db_factory(
+    db: aiosqlite.Connection,
+    db_uri: str,
+) -> Callable[[], Awaitable[aiosqlite.Connection]]:
+    """Liefert eine Async-Factory auf dieselbe migrierte Test-DB (db bleibt Anker-Connection)."""
+    _ = db
+
+    async def _connect() -> aiosqlite.Connection:
+        connection = await aiosqlite.connect(db_uri, uri=True)
+        connection.row_factory = aiosqlite.Row
+        await connection.execute("PRAGMA foreign_keys=ON")
+        return connection
+
+    return _connect
 
 
 @pytest.fixture

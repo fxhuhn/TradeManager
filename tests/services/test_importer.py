@@ -212,12 +212,12 @@ async def test_csv_directory_watcher_success_rename(
                 queue=mock_queue,
                 notifier=mock_notifier,
                 config=mock_config,
-                interval_seconds=1,  # Kurzer Sleep fuer Testdurchlauf
+                interval_seconds=0.05,  # Kurzer Sleep fuer Testdurchlauf
             )
         )
 
         # Dem Watcher Zeit geben, die Datei zu finden und zu verarbeiten
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.15)
         watcher_task.cancel()
 
         try:
@@ -279,11 +279,11 @@ async def test_csv_directory_watcher_error_rename(
                 queue=mock_queue,
                 notifier=mock_notifier,
                 config=mock_config,
-                interval_seconds=1,
+                interval_seconds=0.05,
             )
         )
 
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.15)
         watcher_task.cancel()
 
         try:
@@ -351,12 +351,12 @@ async def test_csv_directory_watcher_disconnected_postpones(
                 queue=mock_queue,
                 notifier=mock_notifier,
                 config=mock_config,
-                interval_seconds=1,
+                interval_seconds=0.05,
             )
         )
 
-        # 2.5 Sekunden warten (der Loop läuft ca. 2 bis 3 Mal)
-        await asyncio.sleep(2.5)
+        # Mehrere Loop-Durchläufe abwarten
+        await asyncio.sleep(0.2)
         watcher_task.cancel()
 
         try:
@@ -1420,7 +1420,7 @@ async def test_process_daily_csv_file_rename_failure(
 
 @pytest.mark.asyncio
 async def test_process_daily_csv_file_with_cancelled_orders_renames_to_err(
-    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection
+    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection, db_factory
 ) -> None:
     """Verifies that if orders from the CSV are Cancelled (e.g. reauth expiry), the file is renamed to .err."""
     from app.services.importer import _process_daily_csv_file
@@ -1437,11 +1437,6 @@ async def test_process_daily_csv_file_with_cancelled_orders_renames_to_err(
         """
     )
     await db.commit()
-
-    async def db_factory():
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     mock_ib = MagicMock()
     mock_notifier = MagicMock()
@@ -1473,7 +1468,7 @@ async def test_process_daily_csv_file_with_cancelled_orders_renames_to_err(
 
 @pytest.mark.asyncio
 async def test_process_daily_csv_file_with_successful_orders_renames_to_bak(
-    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection
+    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection, db_factory
 ) -> None:
     """Verifies that if all orders from the CSV are successfully placed, the file is renamed to .bak."""
     from app.services.importer import _process_daily_csv_file
@@ -1490,11 +1485,6 @@ async def test_process_daily_csv_file_with_successful_orders_renames_to_bak(
         """
     )
     await db.commit()
-
-    async def db_factory():
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     mock_ib = MagicMock()
     mock_notifier = MagicMock()
@@ -1526,7 +1516,7 @@ async def test_process_daily_csv_file_with_successful_orders_renames_to_bak(
 
 @pytest.mark.asyncio
 async def test_process_daily_csv_file_ignores_cancelled_orders_from_previous_days(
-    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection
+    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection, db_factory
 ) -> None:
     """Verifies that historical cancelled orders from prior days do NOT cause .err archive."""
     from app.services.importer import _process_daily_csv_file
@@ -1551,11 +1541,6 @@ async def test_process_daily_csv_file_ignores_cancelled_orders_from_previous_day
         """
     )
     await db.commit()
-
-    async def db_factory():
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     mock_ib = MagicMock()
     mock_notifier = MagicMock()
@@ -1626,7 +1611,7 @@ async def test_run_csv_import_only_returns_queued_trade_groups(
 
 @pytest.mark.asyncio
 async def test_process_daily_csv_file_treats_expired_transmitted_day_orders_as_success(
-    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection
+    tmp_path: Path, mock_config: Config, db: aiosqlite.Connection, db_factory
 ) -> None:
     """Verifies that an order transmitted today and cancelled at EOD (normal market expiry) is NOT an error."""
     from app.services.importer import _process_daily_csv_file
@@ -1644,11 +1629,6 @@ async def test_process_daily_csv_file_treats_expired_transmitted_day_orders_as_s
         """
     )
     await db.commit()
-
-    async def db_factory():
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     mock_ib = MagicMock()
     mock_notifier = MagicMock()

@@ -694,7 +694,7 @@ async def test_save_missing_executions_with_fills_and_db_errors(db) -> None:
     ) as cursor:
         exec_row = await cursor.fetchone()
         assert exec_row is not None
-        assert float(exec_row["price"]) == 150.0
+        assert Decimal(str(exec_row["price"])) == Decimal("150.0")
 
     # 2. Fill found but insert raises exception
     mock_db_fill_err = AsyncMock()

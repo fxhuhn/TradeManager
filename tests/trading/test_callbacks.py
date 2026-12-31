@@ -139,7 +139,8 @@ async def test_callbacks_filled_notification(db, mock_config: Config) -> None:
     assert kwargs["symbol"] == "AAPL"
     assert kwargs["action"] == "BUY"
     assert kwargs["quantity"] == 100
-    assert kwargs["execution_price"] == 150.00
+    assert isinstance(kwargs["execution_price"], Decimal)
+    assert kwargs["execution_price"] == Decimal("150.00")
 
     mock_trigger_settlement.assert_not_called()
 

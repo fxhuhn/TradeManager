@@ -121,6 +121,7 @@ def classify_error_code(code: int, message: str = "") -> ErrorClass:
         2119,
         2157,
         2158,
+        2161,
         2182,
         321,
         322,

@@ -133,6 +133,7 @@ async def test_whatif_short_locate_aborts_immediately_without_timeout(
 @pytest.mark.asyncio
 async def test_callbacks_fail_order_in_db_registers_short_locate_and_deduplicates_alert(
     db: aiosqlite.Connection,
+    db_factory,
     test_config: Config,
 ) -> None:
     """Asynchroner Error 201 registriert Short-Locate und sendet keinen Doppel-Alert."""
@@ -146,11 +147,6 @@ async def test_callbacks_fail_order_in_db_registers_short_locate_and_deduplicate
         """
     )
     await db.commit()
-
-    async def db_factory() -> aiosqlite.Connection:
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     notifier = MagicMock()
     notifier.send_order_failed = AsyncMock(return_value=True)
@@ -181,6 +177,7 @@ async def test_callbacks_fail_order_in_db_registers_short_locate_and_deduplicate
 @pytest.mark.asyncio
 async def test_daily_csv_with_short_locate_error_archives_as_bak(
     db: aiosqlite.Connection,
+    db_factory,
     test_config: Config,
     tmp_path: Path,
 ) -> None:
@@ -191,11 +188,6 @@ async def test_daily_csv_with_short_locate_error_archives_as_bak(
         "205_IkarusFade_TER,ENTRY,TER,STK,SMART,DU123,SELL,10,LMT,120.50,DAY,IkarusFade,\n",
         encoding="utf-8-sig",
     )
-
-    async def db_factory() -> aiosqlite.Connection:
-        conn = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        conn.row_factory = aiosqlite.Row
-        return conn
 
     mock_ib = MagicMock()
     mock_ib.managedAccounts.return_value = ["DU123"]

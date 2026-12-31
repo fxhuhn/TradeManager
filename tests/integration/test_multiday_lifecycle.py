@@ -19,7 +19,10 @@ from app.services.importer import _process_daily_csv_file
 
 @pytest.mark.asyncio
 async def test_multiday_lifecycle_succession(
-    tmp_path: Path, test_config: Config, db: aiosqlite.Connection
+    tmp_path: Path,
+    test_config: Config,
+    db: aiosqlite.Connection,
+    db_factory,
 ) -> None:
     """Simuliert Tag 1 (mit Stornierung zum EOD) gefolgt von Tag 2 (erfolgreiche Orders)."""
     # Arrange
@@ -38,11 +41,6 @@ async def test_multiday_lifecycle_succession(
     mock_notifier = MagicMock()
     mock_notifier.send_importer_info = AsyncMock(return_value=True)
     mock_queue = asyncio.Queue()
-
-    async def db_factory() -> aiosqlite.Connection:
-        connection = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        connection.row_factory = aiosqlite.Row
-        return connection
 
     # --- TAG 1 DURCHLAUF ---
     with patch(

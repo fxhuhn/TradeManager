@@ -113,8 +113,9 @@ def main() -> int:
         "-v",
         "--tb=short",
         "--cov=app",
+        "--cov-branch",
         "--cov-report=term-missing",
-        "--cov-fail-under=80",
+        "--cov-fail-under=94",
     ]
     if not run_gate("Gate 2: Test Suite Verification (Pytest)", pytest_command):
         return 1

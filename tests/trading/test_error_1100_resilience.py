@@ -208,6 +208,7 @@ async def test_callbacks_on_error_1100_sets_wan_disconnected_synchronously(
 @pytest.mark.asyncio
 async def test_callbacks_update_order_status_does_not_overwrite_valid_perm_id_with_zero(
     db: aiosqlite.Connection,
+    db_factory,
     test_config: Config,
 ) -> None:
     """Stellt sicher, dass ein spätes Status-Update mit perm_id=0 eine gültige perm_id nicht überschreibt."""
@@ -226,11 +227,6 @@ async def test_callbacks_update_order_status_does_not_overwrite_valid_perm_id_wi
         """
     )
     await db.commit()
-
-    async def db_factory() -> aiosqlite.Connection:
-        connection = await aiosqlite.connect("file::memory:?cache=shared", uri=True)
-        connection.row_factory = aiosqlite.Row
-        return connection
 
     callbacks = TwsCallbacksManager(
         db_factory=db_factory,

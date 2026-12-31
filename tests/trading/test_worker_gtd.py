@@ -12,6 +12,7 @@ Edge-Case Attack Matrix:
 | TC_INT_04     | Post-Fill group with EXIT (LMT) + EXIT (LOC)         | LMT gets GTD & transmit=True, DB synced.             |
 """
 
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
@@ -75,7 +76,7 @@ def test_config() -> Config:
 
 
 @pytest.fixture
-async def test_db():
+async def test_db() -> AsyncIterator[aiosqlite.Connection]:
     """Initializes in-memory SQLite database with required orders table."""
     connection = await aiosqlite.connect(":memory:")
     connection.row_factory = aiosqlite.Row

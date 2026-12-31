@@ -554,3 +554,100 @@ async def test_start_polling_logs_exception_type_when_message_is_empty(
 
     mock_logger.warning.assert_called_once()
     assert mock_logger.warning.call_args.kwargs["error"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_error_and_edge_branches(mock_config: MagicMock) -> None:
+    """Deckt Fehler- und Randzweige in _register_bot_commands, _fetch_updates, Flex-Sync und Status-Fallback ab."""
+    mock_config.telegram.bot_token = "SECRET_BOT_TOKEN"
+    mock_config.flex_query = MagicMock(token="SECRET_FLEX_TOKEN")
+
+    notifier = MagicMock()
+    notifier.send_message = AsyncMock(return_value=True)
+    notifier.answer_callback_query = AsyncMock(return_value=True)
+    container_manager = MagicMock()
+    container_manager.is_available.return_value = True
+    container_manager.restart_container = AsyncMock(return_value=(True, "OK"))
+    failing_reconnect = AsyncMock(side_effect=RuntimeError("reconnect boom"))
+    failing_status = AsyncMock(side_effect=RuntimeError("status boom"))
+    failing_flex = AsyncMock(
+        side_effect=RuntimeError("SECRET_FLEX_TOKEN / SECRET_BOT_TOKEN leaked")
+    )
+
+    listener = TelegramCommandListener(
+        config=mock_config,
+        notifier=notifier,
+        container_manager=container_manager,
+        trigger_reconnect_callback=failing_reconnect,
+        status_provider_callback=failing_status,
+        flex_sync_callback=None,
+    )
+
+    # 1. _register_bot_commands: HTTP 500 & Exception mit Token-Redaction
+    bad_resp = AsyncMock()
+    bad_resp.status = 500
+    bad_resp.text = AsyncMock(return_value="error")
+    post_ctx = MagicMock()
+    post_ctx.__aenter__ = AsyncMock(return_value=bad_resp)
+    post_ctx.__aexit__ = AsyncMock(return_value=False)
+    mock_session = MagicMock()
+    mock_session.post.return_value = post_ctx
+    session_ctx = MagicMock()
+    session_ctx.__aenter__ = AsyncMock(return_value=mock_session)
+    session_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        assert await listener._register_bot_commands() is False
+
+    with patch("aiohttp.ClientSession", side_effect=RuntimeError("SECRET_BOT_TOKEN")):
+        assert await listener._register_bot_commands() is False
+
+    # 2. _fetch_updates: offset gesetzt, HTTP!=200, ok=False, non-list result
+    listener._last_update_id = 42
+    for status_code, payload in [
+        (502, {}),
+        (200, {"ok": False}),
+        (200, {"ok": True, "result": "not-a-list"}),
+    ]:
+        get_resp = AsyncMock()
+        get_resp.status = status_code
+        get_resp.text = AsyncMock(return_value="err")
+        get_resp.json = AsyncMock(return_value=payload)
+        get_ctx = MagicMock()
+        get_ctx.__aenter__ = AsyncMock(return_value=get_resp)
+        get_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_session.get.return_value = get_ctx
+        with patch("aiohttp.ClientSession", return_value=session_ctx):
+            assert await listener._fetch_updates() == []
+
+    # 3. Non-str text message ignored & callback sync_flex / unknown action
+    await listener._handle_text_message({"chat": {"id": 987654321}, "text": None})
+    await listener._handle_callback_query(
+        {
+            "id": "q1",
+            "message": {"chat": {"id": 987654321}},
+            "data": "sync_flex",
+        }
+    )
+    await listener._handle_callback_query(
+        {
+            "id": "q2",
+            "message": {"chat": {"id": 987654321}},
+            "data": "unknown_btn",
+        }
+    )
+    assert notifier.answer_callback_query.await_count == 2
+
+    # 4. Flex-Sync exception redacts both tokens
+    listener._flex_sync_callback = failing_flex
+    await listener._execute_flex_sync_flow()
+    last_sent = notifier.send_message.call_args[0][0]
+    assert "SECRET_FLEX_TOKEN" not in last_sent
+    assert "SECRET_BOT_TOKEN" not in last_sent
+    assert "***REDACTED***" in last_sent
+
+    # 5. Restart flow survives reconnect callback exception & status falls back on provider exception
+    await listener._execute_ibkr_restart_flow()
+    await listener._send_status_reply()
+    failing_reconnect.assert_awaited_once()
+    failing_status.assert_awaited_once()

@@ -585,11 +585,11 @@ async def test_order_status_sync_loop_run(test_config: Config) -> None:
                 notifier=mock_notifier,
                 trigger_settlement_callback=AsyncMock(),
                 config=test_config,
-                interval_seconds=1,
+                interval_seconds=0.05,
             )
         )
         # Yield to let it run (note: sync loop sleeps first before executing)
-        await asyncio.sleep(1.05)
+        await asyncio.sleep(0.15)
         sync_task.cancel()
 
         try:
