@@ -68,3 +68,57 @@ jobs:
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-repo'
+
+  mutation-testing:
+    name: Functional Core Mutation Testing (mutmut)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run mutmut on Functional Core
+        run: |
+          rm -rf mutants
+          mutmut run
+
+      - name: Publish Mutation Score summary
+        if: always()
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import collections, subprocess
+          res = subprocess.run(["mutmut", "results", "--all", "true"], capture_output=True, text=True, check=True)
+          by_mod = collections.defaultdict(collections.Counter)
+          total_k = total_s = total_all = 0
+          for line in res.stdout.splitlines():
+              if ":" not in line:
+                  continue
+              name, status = [x.strip() for x in line.rsplit(":", 1)]
+              mod = ".".join(name.split(".")[:-1])
+              by_mod[mod][status] += 1
+          print("## 🧬 Weekly Mutation Testing Report (`mutmut`)\n")
+          print("| Module | Total | Killed | Survived | Score |")
+          print("| :--- | :---: | :---: | :---: | :---: |")
+          for mod in sorted(by_mod):
+              c = by_mod[mod]
+              k, s, tot = c["killed"], c["survived"], sum(c.values())
+              total_k += k
+              total_s += s
+              total_all += tot
+              print(f"| `{mod}` | {tot} | {k} | {s} | **{k / tot * 100:.1f}%** |")
+          if total_all:
+              print(f"| **TOTAL** | **{total_all}** | **{total_k}** | **{total_s}** | **{total_k / total_all * 100:.1f}%** |")
+          EOF

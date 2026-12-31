@@ -60,18 +60,18 @@ jobs:
         if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; elif [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
     - name: Run pytest
+      if: matrix.python-version != '3.13'
       continue-on-error: ${{ matrix.python-version == '3.15-dev' }}
       run: |
         # Add current directory to PYTHONPATH so 'app' can be imported
         export PYTHONPATH=$PYTHONPATH:.
         pytest tests/ -v --tb=short
 
-    - name: Run pytest with coverage
+    - name: Run pytest with branch coverage
       if: matrix.python-version == '3.13'
       run: |
-        pip install pytest-cov
         export PYTHONPATH=$PYTHONPATH:.
-        pytest tests/ -v --cov=app --cov-report=xml --cov-report=term-missing --cov-fail-under=95
+        pytest tests/ -v --tb=short --cov=app --cov-branch --cov-report=xml --cov-report=term-missing --cov-fail-under=95
 
     - name: Upload coverage to Codecov
       if: matrix.python-version == '3.13'
