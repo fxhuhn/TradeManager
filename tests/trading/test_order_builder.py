@@ -659,3 +659,33 @@ def test_normalize_routing_exchange(
 ) -> None:
     """Verifies that normalize_routing_exchange maps equities to SMART and preserves/defaults futures."""
     assert normalize_routing_exchange(sec_type, raw_exchange) == expected
+
+
+def test_build_order_mutant_killers_order_id_tif_and_stk_loc_price() -> None:
+    """Tötet Mutanten für orderId, tif-Fallback ('GTC'), parentId, transmit und STK-LOC-Preisrundung."""
+    loc_row = OrderRow(
+        order_id=777,
+        perm_id=None,
+        parent_id=555,
+        trade_group_id="TG_LOC_STK",
+        account_id="DU1",
+        bracket_role="TP",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="SELL",
+        quantity=25,
+        order_type="LOC",
+        target_price=Decimal("150.126"),
+        tif="",
+        strategy_name="Momentum",
+        status="Created",
+    )
+    order = build_order(loc_row)
+    assert order.orderId == 777
+    assert order.orderRef == "Momentum"
+    assert order.tif == "GTC"
+    assert order.orderType == "LOC"
+    assert order.lmtPrice == 150.13
+    assert order.ocaGroup == "OCA_TG_LOC_STK_v4"
+    assert order.ocaType == 3

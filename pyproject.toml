@@ -68,16 +68,22 @@ ignore_missing_imports = true
 
 [tool.mutmut]
 # Strikt auf rein synchrone Functional-Core-Module begrenzt (vermeidet pytest-asyncio/Fork-Konflikte)
-paths_to_mutate = [
+source_paths = [
     "app/services/csv_reader.py",
     "app/trading/order_builder.py",
     "app/trading/error_codes.py",
     "app/core/market_hours.py",
     "app/services/flex_query/matcher.py",
 ]
-tests_dir = [
+also_copy = [
+    "app/",
+    "pytest.ini",
+]
+pytest_add_cli_args_test_selection = [
     "tests/services/test_csv_reader.py",
     "tests/trading/test_order_builder.py",
+    "tests/trading/test_order_builder_futures.py",
+    "tests/trading/test_order_builder_gtd.py",
     "tests/trading/test_error_codes.py",
     "tests/core/test_market_hours.py",
     "tests/flex_query/test_matcher.py",

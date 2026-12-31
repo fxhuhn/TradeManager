@@ -629,3 +629,79 @@ def test_build_order_future_moc_uses_good_after_time_without_time_condition() ->
     assert ib_order_late.orderType == "MKT"
     assert ib_order_late.goodAfterTime == ""
     assert ib_order_late.conditions == []
+
+
+def test_future_time_window_and_price_condition_mutant_killers() -> None:
+    """Tötet Off-by-one-Mutanten (current_time == loc_activation), Early-Close-Schedule und PriceCondition-or/and."""
+    from datetime import date
+
+    from app.core.market_hours import MarketSessionSchedule
+    from app.trading.order_builder import (
+        _build_future_price_condition,
+        _build_future_time_window,
+    )
+
+    early_schedule = MarketSessionSchedule(
+        market="CME_EQUITY_INDEX",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/Chicago",
+        rth_open=datetime(2026, 12, 24, 8, 30, tzinfo=CME_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 12, 0, tzinfo=CME_TIMEZONE),
+        is_early_close=True,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+
+    # 1. Exakt 1 Sekunde vor Early-Close-Aktivierung (11:58:59 < 11:59:00) -> goodAfterTime gesetzt
+    before_exact = datetime(2026, 12, 24, 11, 58, 59, tzinfo=CME_TIMEZONE)
+    gat_before, _ = _build_future_time_window(
+        "MOC", "20261224", before_exact, early_schedule
+    )
+    assert gat_before == "20261224 11:59:00 US/Central"
+
+    # 2. Exakt auf loc_activation (11:59:00 == 11:59:00) -> kein goodAfterTime (tötet < vs <=)
+    at_exact = datetime(2026, 12, 24, 11, 59, 0, tzinfo=CME_TIMEZONE)
+    gat_exact, _ = _build_future_time_window(
+        "MOC", "20261224", at_exact, early_schedule
+    )
+    assert gat_exact is None
+
+    # 3. _build_future_price_condition: LMT mit target_price=None und MKT mit target_price -> beide None (tötet or->and)
+    lmt_no_price = OrderRow(
+        order_id=1,
+        perm_id=None,
+        parent_id=None,
+        trade_group_id="TG1",
+        account_id="DU1",
+        bracket_role="ENTRY",
+        symbol="MNQZ6",
+        sec_type="FUT",
+        exchange="CME",
+        action="BUY",
+        quantity=1,
+        order_type="LMT",
+        target_price=None,
+        tif="DAY",
+        strategy_name="Test",
+        status="Created",
+    )
+    mkt_with_price = OrderRow(
+        order_id=2,
+        perm_id=None,
+        parent_id=None,
+        trade_group_id="TG2",
+        account_id="DU1",
+        bracket_role="ENTRY",
+        symbol="MNQZ6",
+        sec_type="FUT",
+        exchange="CME",
+        action="BUY",
+        quantity=1,
+        order_type="MKT",
+        target_price=Decimal("500.00"),
+        tif="DAY",
+        strategy_name="Test",
+        status="Created",
+    )
+    assert _build_future_price_condition(lmt_no_price, "LMT") is None
+    assert _build_future_price_condition(mkt_with_price, "MKT") is None

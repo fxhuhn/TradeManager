@@ -1287,7 +1287,9 @@ class TwsCallbacksManager:
                         str(price),
                         str(qty),
                         currency,
-                        executed_at,
+                        executed_at.isoformat()
+                        if isinstance(executed_at, datetime)
+                        else executed_at,
                     ),
                 )
             logger.debug(

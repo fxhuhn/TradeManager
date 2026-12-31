@@ -664,3 +664,346 @@ def test_match_flex_statement_withholding_tax_and_payment_in_lieu() -> None:
     assert pil_via_type.category == "PAYMENT_IN_LIEU"
     assert pil_via_type.trade_group_id == "TG_SHORT_SAIC"
     assert pil_via_type.amount == Decimal("-5.00")
+
+
+def test_matcher_remaining_filter_and_evaluation_branches() -> None:
+    """Deckt alle verbleibenden Filter- und Bewertungs-Branches in flex_query.matcher ab."""
+    from app.services.flex_query.matcher import (
+        ExistingExecutionFingerprint,
+        match_flex_trades,
+    )
+    from app.services.flex_query.models import (
+        FlexDividendAccrualRecord,
+        FlexTradeFeeRecord,
+        FlexTradeRecord,
+    )
+
+    # 1. Historical contexts covering account mismatch, settled fallback, cancelled status, action mismatch
+    contexts = [
+        HistoricalTradeContext(
+            account_id="OTHER_ACC",
+            trade_group_id="TG_OTHER",
+            symbol="AAPL",
+            action="BUY",
+            quantity=Decimal("10"),
+            entry_date="2026-06-01",
+            perm_ids=(1001,),
+        ),
+        HistoricalTradeContext(
+            account_id="DU123456",
+            trade_group_id="TG_SETTLED",
+            symbol="AAPL",
+            action="BUY",
+            quantity=Decimal("10"),
+            entry_date="2026-06-05",
+            exit_date="2026-06-06",
+            is_settled=True,
+            perm_ids=(2001,),
+        ),
+        HistoricalTradeContext(
+            account_id="DU123456",
+            trade_group_id="TG_CANCELLED",
+            symbol="MSFT",
+            action="BUY",
+            quantity=Decimal("5"),
+            entry_date="2026-06-01",
+            status="Cancelled",
+            perm_ids=(3001,),
+        ),
+        HistoricalTradeContext(
+            account_id="DU123456",
+            trade_group_id="TG_OPEN_ENTRY",
+            symbol="NVDA",
+            action="BUY",
+            quantity=Decimal("8"),
+            entry_date="2026-06-10",
+            perm_ids=(4001,),
+        ),
+    ]
+
+    # Fingerprints exercising every mismatch branch + used index
+    fingerprints = [
+        ExistingExecutionFingerprint(
+            account_id="OTHER_ACC",
+            symbol="NVDA",
+            action="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("120.00"),
+            executed_date="2026-06-11",
+        ),
+        ExistingExecutionFingerprint(
+            account_id="DU123456",
+            symbol="NVDA",
+            action="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("120.00"),
+            executed_date="2026-06-10",  # date mismatch
+        ),
+        ExistingExecutionFingerprint(
+            account_id="DU123456",
+            symbol="TSLA",  # symbol mismatch
+            action="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("120.00"),
+            executed_date="2026-06-11",
+        ),
+        ExistingExecutionFingerprint(
+            account_id="DU123456",
+            symbol="NVDA",
+            action="SELL",
+            quantity=Decimal("99"),  # qty mismatch
+            price=Decimal("120.00"),
+            executed_date="2026-06-11",
+        ),
+        ExistingExecutionFingerprint(
+            account_id="DU123456",
+            symbol="NVDA",
+            action="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("150.00"),  # price mismatch
+            executed_date="2026-06-11",
+        ),
+        ExistingExecutionFingerprint(
+            account_id="DU123456",
+            symbol="NVDA",
+            action="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("120.00"),
+            executed_date="2026-06-11",  # exact match (consumed once)
+        ),
+    ]
+
+    trades = [
+        # Matches fingerprint #5 on first call, then index is in used_fp_indices for next trade
+        FlexTradeRecord(
+            account_id="DU123456",
+            symbol="NVDA",
+            sec_type="STK",
+            date_time="20260611;150000",
+            buy_sell="SELL",
+            quantity=Decimal("8"),
+            price=Decimal("120.00"),
+            total_commission=Decimal("1.00"),
+            currency="USD",
+            trade_id="T_FP_1",
+            order_reference="",
+        ),
+        # Same direction (lowercase 'buy' kills .lower() mutant) -> MISSING_ENTRY
+        FlexTradeRecord(
+            account_id="DU123456",
+            symbol="NVDA",
+            sec_type="STK",
+            date_time="20260611;150500",
+            buy_sell="buy",
+            quantity=Decimal("8"),
+            price=Decimal("119.00"),
+            total_commission=Decimal("1.00"),
+            currency="USD",
+            trade_id="T_MISS_ENTRY",
+            order_reference="4001",
+            ib_order_id="4001",
+        ),
+        # Order-ID matched to Cancelled context -> UNMATCHED
+        FlexTradeRecord(
+            account_id="DU123456",
+            symbol="MSFT",
+            sec_type="STK",
+            date_time="20260611;151000",
+            buy_sell="SELL",
+            quantity=Decimal("5"),
+            price=Decimal("400.00"),
+            total_commission=Decimal("1.00"),
+            currency="USD",
+            trade_id="T_CANC",
+            order_reference="3001",
+            ib_order_id="3001",
+        ),
+        # Heuristic match hitting settled fallback (and skipping earlier date / other account)
+        FlexTradeRecord(
+            account_id="DU123456",
+            symbol="AAPL",
+            sec_type="STK",
+            date_time="20260606;160000",
+            buy_sell="SELL",
+            quantity=Decimal("10"),
+            price=Decimal("200.00"),
+            total_commission=Decimal("1.00"),
+            currency="USD",
+            trade_id="T_SETTLED_HEUR",
+            order_reference="",
+        ),
+        # Date before entry_date -> skipped in heuristic -> UNMATCHED
+        FlexTradeRecord(
+            account_id="DU123456",
+            symbol="AAPL",
+            sec_type="STK",
+            date_time="20260501;160000",
+            buy_sell="SELL",
+            quantity=Decimal("10"),
+            price=Decimal("200.00"),
+            total_commission=Decimal("1.00"),
+            currency="USD",
+            trade_id="T_TOO_EARLY",
+            order_reference="",
+        ),
+    ]
+
+    actions = match_flex_trades(
+        trades=trades,
+        historical_trades=contexts,
+        existing_exec_ids=set(),
+        existing_exec_fingerprints=fingerprints,
+    )
+    by_id = {a.trade.trade_id: a.action_type for a in actions}
+    assert by_id["T_FP_1"] == "ALREADY_RECONCILED"
+    assert by_id["T_MISS_ENTRY"] == "MISSING_ENTRY"
+    assert by_id["T_CANC"] == "UNMATCHED"
+    assert by_id["T_SETTLED_HEUR"] == "ALREADY_RECONCILED"
+    assert by_id["T_TOO_EARLY"] == "UNMATCHED"
+
+    # 2. Dividend accrual with tax == 0 and trade fee with empty symbol / action mismatch
+    statement = ParsedFlexStatement(
+        account_id="DU123456",
+        from_date="2026-06-01",
+        to_date="2026-06-30",
+        when_generated="20260630;235900",
+        dividend_accruals=(
+            FlexDividendAccrualRecord(
+                account_id="DU123456",
+                symbol="AAPL",
+                description="AAPL DIVIDEND",
+                ex_date="2026-06-05",
+                pay_date="2026-06-20",
+                quantity=Decimal("10"),
+                gross_rate=Decimal("0.50"),
+                gross_amount=Decimal("5.00"),
+                tax=Decimal("0.0"),
+                fee=Decimal("0.0"),
+                net_amount=Decimal("5.00"),
+                currency="USD",
+            ),
+        ),
+        trade_fees=(
+            FlexTradeFeeRecord(
+                account_id="DU123456",
+                symbol="",
+                date_time="20260605;150000",
+                buy_sell="SELL",
+                quantity=Decimal("10"),
+                price=Decimal("200.00"),
+                total_commission=Decimal("-1.00"),
+                broker_execution_charge=Decimal("0.0"),
+                broker_clearing_charge=Decimal("0.0"),
+                third_party_execution_charge=Decimal("0.0"),
+                third_party_clearing_charge=Decimal("0.0"),
+                third_party_regulatory_charge=Decimal("-0.05"),
+                other=Decimal("0.0"),
+                currency="USD",
+                trade_id="FEE_EMPTY_SYM",
+                order_reference="",
+            ),
+            FlexTradeFeeRecord(
+                account_id="DU123456",
+                symbol="AAPL",
+                date_time="20260605;150000",
+                buy_sell="SELL",  # action mismatch against BUY context
+                quantity=Decimal("10"),
+                price=Decimal("200.00"),
+                total_commission=Decimal("-1.00"),
+                broker_execution_charge=Decimal("0.0"),
+                broker_clearing_charge=Decimal("0.0"),
+                third_party_execution_charge=Decimal("0.0"),
+                third_party_clearing_charge=Decimal("0.0"),
+                third_party_regulatory_charge=Decimal("-0.05"),
+                other=Decimal("0.0"),
+                currency="USD",
+                trade_id="FEE_ACTION_MISMATCH",
+                order_reference="",
+            ),
+        ),
+    )
+    ledger_rows = match_flex_statement(statement, contexts)
+    assert any(r.category == "DIVIDEND" for r in ledger_rows)
+    assert not any(r.category == "WITHHOLDING_TAX" for r in ledger_rows)
+
+
+def test_matcher_mutant_killers_hashes_capital_transfer_and_classification() -> None:
+    """Tötet Mutanten für external_reference_id, continue->break nach Deposit und _classify_cash_transaction."""
+    from app.services.flex_query.matcher import _classify_cash_transaction
+    from app.services.flex_query.models import FlexBorrowFeeRecord
+
+    # 1. Deposit gefolgt von regulärer Dividende -> Dividende MUSS gebucht werden (tötet continue->break)
+    statement = ParsedFlexStatement(
+        account_id="DU123456",
+        from_date="2026-06-01",
+        to_date="2026-06-30",
+        when_generated="20260630;235900",
+        cash_transactions=(
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                date_time="20260602",
+                transaction_type="Deposits/Withdrawals",
+                description="ELECTRONIC FUND TRANSFER",
+                symbol="",
+                amount=Decimal("5000.00"),
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+            FlexCashTransactionRecord(
+                account_id="DU123456",
+                date_time="20260605",
+                transaction_type="Dividends",
+                description="AAPL CASH DIVIDEND",
+                symbol="AAPL",
+                amount=Decimal("12.50"),
+                currency="USD",
+                fx_rate_to_base=Decimal("1.0"),
+            ),
+        ),
+        borrow_fees=(
+            FlexBorrowFeeRecord(
+                account_id="DU123456",
+                value_date="2026-06-10",
+                symbol="SAIC",
+                description="HTB FEE",
+                quantity=Decimal("10"),
+                borrow_fee_rate=Decimal("0.5"),
+                borrow_fee=Decimal("-0.25"),
+                currency="USD",
+            ),
+        ),
+    )
+    rows = match_flex_statement(statement, [])
+    assert len(rows) == 2
+    assert {r.category for r in rows} == {"DIVIDEND", "BORROW_FEE"}
+    for row in rows:
+        assert isinstance(row.external_reference_id, str)
+        assert len(row.external_reference_id) == 32
+    assert rows[0].external_reference_id != rows[1].external_reference_id
+
+    # 2. _classify_cash_transaction Vollmatrix
+    assert _classify_cash_transaction("dividends", "aapl dividend") == (
+        "DIVIDEND",
+        "BUY",
+    )
+    assert _classify_cash_transaction("withholding tax", "us tax") == (
+        "WITHHOLDING_TAX",
+        "BUY",
+    )
+    assert _classify_cash_transaction("payment in lieu of dividends", "pil") == (
+        "PAYMENT_IN_LIEU",
+        "SELL",
+    )
+    assert _classify_cash_transaction("broker interest paid", "usd debit int") == (
+        "INTEREST_DEBIT",
+        None,
+    )
+    assert _classify_cash_transaction("broker interest received", "eur credit int") == (
+        "INTEREST_CREDIT",
+        None,
+    )
+    assert _classify_cash_transaction("other fees", "market data cme") == (
+        "MARKET_DATA",
+        None,
+    )
+    assert _classify_cash_transaction("other fees", "misc fee") == ("OTHER_FEE", None)

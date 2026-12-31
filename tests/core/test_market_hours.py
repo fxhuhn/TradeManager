@@ -303,3 +303,170 @@ def test_get_market_key_for_symbol_and_default_weekend() -> None:
     saturday = get_default_market_session("US_EQUITY", date(2026, 12, 26))
     assert saturday.is_closed is True
     assert get_loc_gtd_cutoff_datetime(saturday) is None
+    assert get_future_moc_activation_datetime(saturday) is None
+    assert get_eod_suppression_cutoff_datetime(saturday) is None
+
+
+def test_market_hours_edge_branches_and_combine_closed_sources() -> None:
+    """Deckt leere liquidHours, ungültige Segmente und combine_future_effective_schedule Randfälle ab."""
+    # 1. Empty / whitespace liquid_hours
+    assert parse_ibkr_liquid_hours(
+        "US_EQUITY", "", "US/Eastern", date(2026, 10, 1)
+    ) == (
+        None,
+        False,
+    )
+    assert parse_ibkr_liquid_hours(
+        "US_EQUITY", "   ", "US/Eastern", date(2026, 10, 1)
+    ) == (None, False)
+
+    # 2. Malformed segment & end <= start segment ignored
+    sched, _ = parse_ibkr_liquid_hours(
+        "US_EQUITY",
+        "20261001:1600-20261001:0930;20261001:BAD-20261001:BAD;20261001:NO_HYPHEN",
+        "US/Eastern",
+        date(2026, 10, 1),
+    )
+    assert sched is None
+
+    # 3. combine_future_effective_schedule when only ONE side has rth_close=None
+    open_cme = MarketSessionSchedule(
+        market="CME_EQUITY_INDEX",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/Chicago",
+        rth_open=datetime(2026, 12, 24, 8, 30, tzinfo=CME_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 15, 0, tzinfo=CME_TIMEZONE),
+        is_early_close=False,
+        is_closed=False,
+        source="DETERMINISTIC_FALLBACK",
+    )
+    none_close_us = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=None,
+        rth_close=None,
+        is_early_close=False,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    closed_combined = combine_future_effective_schedule(none_close_us, open_cme)
+    assert closed_combined.is_closed is True
+    assert closed_combined.rth_close is None
+
+    # 4. Source propagation: IBKR_PLUS_GUARD & DETERMINISTIC_FALLBACK -> IBKR_CONTRACT_DETAILS
+    us_guard = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 12, 24, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=True,
+        is_closed=False,
+        source="IBKR_PLUS_GUARD",
+    )
+    assert (
+        combine_future_effective_schedule(us_guard, open_cme).source
+        == "IBKR_PLUS_GUARD"
+    )
+
+    us_ibkr = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 12, 24, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=True,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    assert (
+        combine_future_effective_schedule(us_ibkr, open_cme).source
+        == "IBKR_CONTRACT_DETAILS"
+    )
+
+
+def test_market_hours_mutant_killers_fields_guard_and_rth_segment() -> None:
+    """Tötet Dataclass-Feld-, Early-Close-Guard- und _select_rth_segment-Mutanten."""
+    from app.core.market_hours import _select_rth_segment
+
+    # 1. Vollständige Feldprüfung auf get_default_market_session & combine_future_effective_schedule
+    normal_day = date(2026, 10, 15)
+    us_default = get_default_market_session("US_EQUITY", normal_day)
+    assert us_default.market == "US_EQUITY"
+    assert us_default.trade_date == normal_day
+    assert us_default.timezone_name == "America/New_York"
+    assert us_default.rth_open == datetime(
+        2026, 10, 15, 9, 30, tzinfo=NEW_YORK_TIMEZONE
+    )
+    assert us_default.rth_close == datetime(
+        2026, 10, 15, 16, 0, tzinfo=NEW_YORK_TIMEZONE
+    )
+    assert us_default.is_early_close is False
+    assert us_default.is_closed is False
+    assert us_default.source == "DETERMINISTIC_FALLBACK"
+
+    cme_default = get_default_market_session("CME_EQUITY_INDEX", normal_day)
+    combined_normal = combine_future_effective_schedule(us_default, cme_default)
+    assert combined_normal.market == "CME_EQUITY_INDEX"
+    assert combined_normal.trade_date == normal_day
+    assert combined_normal.timezone_name == "America/Chicago"
+    assert combined_normal.rth_open == datetime(
+        2026, 10, 15, 8, 30, tzinfo=CME_TIMEZONE
+    )
+    assert combined_normal.rth_close == datetime(
+        2026, 10, 15, 15, 0, tzinfo=CME_TIMEZONE
+    )
+    assert combined_normal.is_early_close is False
+    assert combined_normal.is_closed is False
+
+    # 2. merge_ibkr_with_early_close_guard: Normaltag unverändert + is_closed vs rth_close=None
+    ibkr_normal = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=normal_day,
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 10, 15, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=datetime(2026, 10, 15, 16, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=False,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    merged_normal = merge_ibkr_with_early_close_guard(
+        "US_EQUITY", ibkr_normal, normal_day
+    )
+    assert merged_normal == ibkr_normal
+
+    ibkr_closed_with_close = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 12, 24),
+        timezone_name="America/New_York",
+        rth_open=None,
+        rth_close=datetime(2026, 12, 24, 13, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=False,
+        is_closed=True,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    assert (
+        merge_ibkr_with_early_close_guard(
+            "US_EQUITY", ibkr_closed_with_close, date(2026, 12, 24)
+        ).is_closed
+        is True
+    )
+
+    # 3. _select_rth_segment: Overnight-Segment (Start Vortag, Ende target_date) vs 15:59 vs 16:00
+    overnight_seg = (
+        datetime(2026, 10, 14, 17, 0, tzinfo=CME_TIMEZONE),
+        datetime(2026, 10, 15, 8, 30, tzinfo=CME_TIMEZONE),
+    )
+    evening_reopen_16 = (
+        datetime(2026, 10, 15, 16, 0, tzinfo=CME_TIMEZONE),
+        datetime(2026, 10, 15, 23, 0, tzinfo=CME_TIMEZONE),
+    )
+    day_seg_15 = (
+        datetime(2026, 10, 15, 15, 0, tzinfo=CME_TIMEZONE),
+        datetime(2026, 10, 15, 15, 59, tzinfo=CME_TIMEZONE),
+    )
+    assert (
+        _select_rth_segment([overnight_seg, evening_reopen_16, day_seg_15], normal_day)
+        == day_seg_15
+    )

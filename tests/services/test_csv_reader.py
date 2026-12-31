@@ -587,3 +587,28 @@ def test_load_csv_handles_invalid_data_format(tmp_path: Path) -> None:
 
     # Assert
     assert grouped == {}  # Skipped due to ValueError on int() conversion
+
+
+def test_csv_reader_mutant_killers_utf8_bom_and_group_id_mismatch(
+    tmp_path: Path,
+) -> None:
+    """Tötet Mutanten für utf-8-sig (echtes BOM), Group-ID-Mismatch und TP/EXIT-Rollen."""
+    # 1. Echtes UTF-8-BOM (\xef\xbb\xbf) muss von load_csv sauber ohne BOM im Header gelesen werden
+    bom_csv = tmp_path / "orders_bom.csv"
+    bom_csv.write_bytes(
+        b"\xef\xbb\xbftrade_group_id,bracket_role,symbol,sec_type,exchange,account_id,action,quantity,order_type,target_price,tif,strategy_name\n"
+        b"G_BOM,ENTRY,AAPL,STK,SMART,DU1,BUY,10,LMT,150.00,DAY,Momentum\n"
+        b"G_BOM,TP,AAPL,STK,SMART,DU1,SELL,10,LMT,160.00,GTC,Momentum\n"
+        b"G_BOM,EXIT,AAPL,STK,SMART,DU1,SELL,10,MOC,,DAY,Momentum\n"
+    )
+    grouped = load_csv(bom_csv)
+    assert "G_BOM" in grouped
+    assert len(grouped["G_BOM"]) == 3
+    valid, reason = validate_group("G_BOM", grouped["G_BOM"])
+    assert valid is True
+    assert reason == ""
+
+    # 2. Group-ID-Mismatch muss False liefern (tötet False -> True Mutant)
+    mismatch_ok, mismatch_reason = validate_group("WRONG_GROUP_ID", grouped["G_BOM"])
+    assert mismatch_ok is False
+    assert "WRONG_GROUP_ID" in mismatch_reason

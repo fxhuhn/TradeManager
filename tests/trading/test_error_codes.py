@@ -211,3 +211,58 @@ def test_classify_error_code_with_read_only_message() -> None:
         classify_error_code(321, "Please enter a local symbol or an expiry")
         == ErrorClass.INFO
     )
+
+
+def test_error_codes_mutant_killers_short_locate_reauth_and_market_closed() -> None:
+    """Tötet Logik-Mutanten in is_short_locate_error, is_reauthorization_error und is_market_closed_for_symbol."""
+    from datetime import date, datetime
+
+    from app.core.market_hours import NEW_YORK_TIMEZONE, MarketSessionSchedule
+    from app.trading.error_codes import (
+        is_market_closed_for_symbol,
+        is_reauthorization_error,
+        is_short_locate_error,
+    )
+
+    # 1. is_short_locate_error Positiv-/Negativ-Matrix
+    assert is_short_locate_error(201, "No shares available to short") is True
+    assert is_short_locate_error(201, "Order rejected - hard to borrow") is True
+    assert is_short_locate_error(201, "") is False
+    assert is_short_locate_error(500, "Network error") is False
+    assert is_short_locate_error(201, "Insufficient margin") is False
+
+    # 2. is_reauthorization_error Positiv-/Negativ-Matrix (muss Short-Locate ausschließen)
+    assert (
+        is_reauthorization_error(
+            201, "Please log in to Client Portal to complete verification"
+        )
+        is True
+    )
+    assert is_reauthorization_error(201, "") is False
+    assert is_reauthorization_error(500, "Network error") is False
+    assert is_reauthorization_error(201, "No shares available to short") is False
+
+    # 3. is_market_closed_for_symbol: is_closed=True mit rth_close!=None UND is_closed=False mit rth_close=None
+    now_ny = datetime(2026, 10, 15, 11, 0, tzinfo=NEW_YORK_TIMEZONE)
+    closed_with_time = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 10, 15),
+        timezone_name="America/New_York",
+        rth_open=None,
+        rth_close=datetime(2026, 10, 15, 16, 0, tzinfo=NEW_YORK_TIMEZONE),
+        is_early_close=False,
+        is_closed=True,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    open_without_close = MarketSessionSchedule(
+        market="US_EQUITY",
+        trade_date=date(2026, 10, 15),
+        timezone_name="America/New_York",
+        rth_open=datetime(2026, 10, 15, 9, 30, tzinfo=NEW_YORK_TIMEZONE),
+        rth_close=None,
+        is_early_close=False,
+        is_closed=False,
+        source="IBKR_CONTRACT_DETAILS",
+    )
+    assert is_market_closed_for_symbol("AAPL", now_ny, closed_with_time) is True
+    assert is_market_closed_for_symbol("AAPL", now_ny, open_without_close) is True

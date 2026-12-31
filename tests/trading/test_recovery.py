@@ -1245,3 +1245,143 @@ async def test_reconcile_broker_positions_divides_futures_avg_cost_by_multiplier
         exec_row = await cursor.fetchone()
         assert exec_row is not None
         assert Decimal(str(exec_row["price"])) == Decimal("20500.0")
+
+
+@pytest.mark.asyncio
+async def test_recovery_remaining_error_and_fallback_branches(db) -> None:
+    """Deckt fetch_executions, Orphan-Child-Skip, VWAP-Randfälle und CompletedOrders-Fallback ab."""
+    from types import SimpleNamespace
+
+    from app.core.models import OrderRow
+    from app.trading.recovery import (
+        _resolve_external_exit_price,
+        _resolve_vwap_from_fills,
+        _save_missing_executions,
+        fetch_executions,
+    )
+
+    # 1. fetch_executions: missing callable, TimeoutError, generic Exception
+    await fetch_executions(SimpleNamespace(), timeout_seconds=0.1)  # type: ignore[arg-type]
+
+    ib_timeout = MagicMock()
+    ib_timeout.reqExecutionsAsync = AsyncMock(side_effect=TimeoutError("timeout"))
+    await fetch_executions(ib_timeout, timeout_seconds=0.1)
+
+    ib_err = MagicMock()
+    ib_err.reqExecutionsAsync = AsyncMock(side_effect=RuntimeError("boom"))
+    await fetch_executions(ib_err, timeout_seconds=0.1)
+
+    # 2. _recover_order_executions skips orphan SL/TP child when ENTRY is Cancelled
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, status
+        ) VALUES
+            (8101, NULL, 'TG_ORPHAN', 'U1', 'ENTRY', 'AAPL', 'STK', 'SMART', 'BUY', 10, 'LMT', 'Cancelled'),
+            (8102, 8101, 'TG_ORPHAN', 'U1', 'SL', 'AAPL', 'STK', 'SMART', 'SELL', 10, 'STP', 'Submitted')
+        """
+    )
+    await db.commit()
+    orphan_child = OrderRow(
+        order_id=8102,
+        perm_id=None,
+        parent_id=8101,
+        trade_group_id="TG_ORPHAN",
+        account_id="U1",
+        bracket_role="SL",
+        symbol="AAPL",
+        sec_type="STK",
+        exchange="SMART",
+        action="SELL",
+        quantity=10,
+        order_type="STP",
+        target_price=Decimal("140.0"),
+        tif="GTC",
+        strategy_name="Test",
+        status="Submitted",
+    )
+    ib_fills = MagicMock()
+    ib_fills.fills.side_effect = AssertionError(
+        "fills() must not be called for orphan child"
+    )
+    await _save_missing_executions(db, orphan_child, ib_fills)
+
+    # 3. _resolve_vwap_from_fills skips invalid fills and returns None when total_qty <= 0
+    invalid_fill = SimpleNamespace(
+        execution=SimpleNamespace(price=0, shares=-5),
+        commissionReport=None,
+    )
+    assert _resolve_vwap_from_fills([invalid_fill]) is None
+
+    # 4. _resolve_external_exit_price: fills() exception -> falls back to tws_completed_orders
+    ib_bad_fills = MagicMock()
+    ib_bad_fills.fills.side_effect = RuntimeError("fills broken")
+    completed_orders = {
+        1: SimpleNamespace(contract=None, order=None, orderStatus=None),
+        2: SimpleNamespace(
+            contract=SimpleNamespace(symbol="AAPL", localSymbol="AAPL"),
+            order=SimpleNamespace(action="SELL"),
+            orderStatus=SimpleNamespace(status="Cancelled", avgFillPrice=0.0),
+        ),
+        3: SimpleNamespace(
+            contract=SimpleNamespace(symbol="AAPL", localSymbol="AAPL"),
+            order=SimpleNamespace(action="BUY"),
+            orderStatus=SimpleNamespace(status="Filled", avgFillPrice=150.0),
+        ),
+        4: SimpleNamespace(
+            contract=SimpleNamespace(symbol="AAPL", localSymbol="AAPL"),
+            order=SimpleNamespace(action="SELL"),
+            orderStatus=SimpleNamespace(status="Filled", avgFillPrice=162.5),
+        ),
+    }
+    resolution = await _resolve_external_exit_price(
+        interactive_brokers_session=ib_bad_fills,
+        symbol="AAPL",
+        entry_action="BUY",
+        tws_completed_orders=completed_orders,
+    )
+    assert resolution.has_verified_fill is True
+    assert resolution.price == Decimal("162.5")
+
+    # 5. reconcile_broker_positions survives deficit recovery exception gracefully
+    await db.execute(
+        """
+        INSERT INTO orders (
+            order_id, perm_id, parent_id, trade_group_id, account_id, bracket_role,
+            symbol, sec_type, exchange, action, quantity, order_type, target_price, status
+        ) VALUES (8201, 88201, NULL, 'TG_DEF_ERR', 'U1', 'ENTRY', 'AMD', 'STK', 'SMART', 'BUY', 10, 'LMT', '100.0', 'Filled')
+        """
+    )
+    await db.execute(
+        """
+        INSERT INTO executions (exec_id, order_id, price, qty, commission, currency, executed_at)
+        VALUES ('EX_8201', 8201, '100.0', '10', '1.0', 'USD', '2026-10-15 14:00:00')
+        """
+    )
+    await db.commit()
+
+    ib_pos = MagicMock()
+    ib_pos.positions.return_value = [
+        SimpleNamespace(
+            account="U1",
+            contract=SimpleNamespace(
+                symbol="AMD",
+                localSymbol="AMD",
+                secType="STK",
+                exchange="SMART",
+                currency="USD",
+            ),
+            position=0.0,
+            avgCost=0.0,
+        )
+    ]
+    with patch(
+        "app.trading.recovery._recover_broker_position_deficit",
+        new=AsyncMock(side_effect=RuntimeError("simulated deficit error")),
+    ):
+        await reconcile_broker_positions(
+            database_connection=db,
+            interactive_brokers_session=ib_pos,
+            notifier=MagicMock(),
+        )

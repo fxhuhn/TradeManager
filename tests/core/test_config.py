@@ -366,3 +366,72 @@ def test_config_parsing_disabled_strategies(tmp_path: Path) -> None:
     assert config.app.is_strategy_disabled("DipBuyer") is False
     assert config.app.is_strategy_disabled("") is False
     assert config.app.is_strategy_disabled(None) is False
+
+
+def test_config_validation_errors_and_futures_margin_branches(tmp_path: Path) -> None:
+    """Deckt Validierungsfehler (.env, Account-Grenzen, HTTPS, fehlende TOML) und Futures-Margins ab."""
+    from decimal import Decimal
+
+    import pytest
+
+    from app.core.config import FuturesConfig, _to_decimal, load_env
+
+    # 1. Missing config.toml
+    with pytest.raises(FileNotFoundError, match="config.toml nicht gefunden"):
+        load_config(tmp_path)
+
+    # 2. _to_decimal with Decimal passthrough
+    assert _to_decimal(Decimal("0.42"), Decimal("0.10")) == Decimal("0.42")
+
+    # 3. load_env invalid key name & line without '='
+    bad_env = tmp_path / ".env"
+    bad_env.write_text("LINE_WITHOUT_EQUALS\n123INVALID=foo\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Ungueltiger Schluesselname"):
+        load_env(bad_env)
+    bad_env.unlink()
+
+    # 4. FuturesConfig.get_margin_requirement exact, prefix, and default fallback
+    futures_cfg = FuturesConfig(
+        margin_requirements={"MNQ": Decimal("2500"), "MES": Decimal("2000")},
+        default_margin=Decimal("3500"),
+    )
+    assert futures_cfg.get_margin_requirement("MNQ") == Decimal("2500")
+    assert futures_cfg.get_margin_requirement("MNQZ6") == Decimal("2500")
+    assert futures_cfg.get_margin_requirement("UNKNOWN") == Decimal("3500")
+
+    # 5. Account boundary validation errors
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text("[account]\nmax_margin_usage_pct = 1.5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="max_margin_usage_pct"):
+        load_config(tmp_path)
+
+    cfg_file.write_text("[account]\nmin_cushion_pct = -0.1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="min_cushion_pct"):
+        load_config(tmp_path)
+
+    # 6. FlexQuery non-HTTPS base_url rejected
+    cfg_file.write_text(
+        '[flex_query]\nbase_url = "http://insecure.example.com"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="https://"):
+        load_config(tmp_path)
+
+    # 7. Futures bafin_cash_protection, top-level min_days_to_expiration, and future_margins
+    cfg_file.write_text(
+        "min_days_to_expiration = 14\n"
+        '[future_asset_mapping]\nQQQ = "MNQ"\n"" = "BAD"\n'
+        '[future_strategies]\nenabled = "not-a-list"\n'
+        "[future_margins]\ndefault_margin = 4000\nMNQ = 2200\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(tmp_path)
+    assert loaded.futures.min_days_to_expiration == 14
+    assert loaded.futures.default_margin == Decimal("4000")
+    assert loaded.futures.margin_requirements["MNQ"] == Decimal("2200")
+
+    cfg_file.write_text(
+        "[futures]\nbafin_cash_protection = false\n",
+        encoding="utf-8",
+    )
+    loaded_no_bafin = load_config(tmp_path)
+    assert loaded_no_bafin.futures.bafin_cash_protection is False
